@@ -254,6 +254,172 @@ body {
   color: #6ee0a6;
 }
 
+.status-pill.new_ssd {
+  background-color: rgba(168, 124, 255, 0.16);
+  border-color: rgba(168, 124, 255, 0.45);
+  color: #c7a6ff;
+}
+
+.status-pill.local_only {
+  background-color: rgba(224, 164, 75, 0.16);
+  border-color: rgba(224, 164, 75, 0.45);
+  color: #f5c36d;
+}
+
+.status-pill.uploading {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background-color: rgba(79, 140, 255, 0.16);
+  border-color: rgba(79, 140, 255, 0.45);
+  color: #8ab4ff;
+}
+
+.field-checkbox {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.86rem;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.btn-cancel-sm {
+  padding: 5px 10px;
+  border: none;
+  border-radius: 6px;
+  background-color: var(--danger);
+  color: #ffffff;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn-cancel-sm:hover:not(:disabled) {
+  background-color: var(--danger-hover);
+}
+
+.card-saves {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.card-saves-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.saves-unconfigured {
+  color: var(--warn);
+  font-weight: 600;
+}
+
+.card-saves-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.save-path-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background-color: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 0.75rem;
+}
+
+.save-path-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.btn-xs {
+  padding: 3px 8px;
+  font-size: 0.74rem;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background-color: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.btn-xs:hover:not(:disabled) {
+  background-color: var(--surface-hover);
+}
+
+.btn-xs.danger {
+  border-color: rgba(217, 83, 79, 0.45);
+  color: #f08a87;
+}
+
+.discovery-subtitle {
+  font-size: 0.9rem;
+  color: var(--text);
+}
+
+.discovery-list {
+  max-height: 280px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px;
+  background-color: var(--bg);
+}
+
+.discovery-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 0.82rem;
+  padding: 4px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.discovery-item:hover {
+  background-color: var(--surface);
+}
+
+.discovery-item-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.discovery-path {
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 0.78rem;
+  color: var(--text);
+  word-break: break-all;
+}
+
+.discovery-meta {
+  flex-shrink: 0;
+  color: var(--muted);
+  font-size: 0.76rem;
+}
+
 .card-save-sync {
   display: flex;
   flex-direction: column;

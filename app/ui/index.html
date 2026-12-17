@@ -85,6 +85,11 @@
           </label>
         </div>
 
+        <label class="field-checkbox">
+          <input id="cfg-auto-upload-new" type="checkbox" />
+          <span>Enviar jogos novos automaticamente</span>
+        </label>
+
         <div id="settings-error" class="form-error hidden"></div>
 
         <div class="modal-footer">
@@ -92,6 +97,28 @@
           <button id="save-settings-btn" class="btn-save" type="submit">Salvar</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <div id="save-discovery-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="discovery-title">
+    <div class="modal">
+      <div class="modal-header">
+        <h2 id="discovery-title">Descoberta de saves</h2>
+        <button id="close-discovery-btn" class="btn-icon" type="button" aria-label="Fechar">✕</button>
+      </div>
+      <div class="modal-body">
+        <p id="discovery-subtitle" class="discovery-subtitle">Estes arquivos mudaram durante o jogo. Quer sincronizar algum como save?</p>
+        <div id="discovery-list" class="discovery-list"></div>
+        <label class="field-checkbox">
+          <input id="discovery-skip-future" type="checkbox" />
+          <span>Não perguntar de novo para este jogo</span>
+        </label>
+        <div id="discovery-error" class="form-error hidden"></div>
+        <div class="modal-footer">
+          <button id="ignore-discovery-btn" class="btn-secondary" type="button">Ignorar</button>
+          <button id="save-discovery-btn" class="btn-save" type="button">Salvar selecionados</button>
+        </div>
+      </div>
     </div>
   </div>
 

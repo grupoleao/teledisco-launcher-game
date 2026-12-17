@@ -249,12 +249,14 @@ pub fn scan_library(
                     cover: None,
                     playtime_secs: 0,
                     max_mtime: scanned.max_mtime,
+                    skip_save_discovery: false,
                 };
                 if let Some(prev) = prev_map.get(&scanned.folder) {
                     game.exe_override = prev.exe_override.clone();
                     game.save_paths = prev.save_paths.clone();
                     game.cover = prev.cover.clone();
                     game.playtime_secs = prev.playtime_secs;
+                    game.skip_save_discovery = prev.skip_save_discovery;
                     if game.exe_override.is_some() && !scanned.override_found {
                         let old = game.exe_override.take().unwrap_or_default();
                         report.warnings.push(format!(
@@ -633,6 +635,108 @@ fn is_discarded_exe_name(name_lower: &str, stem_alnum: &str, folder_alnum: &str)
     ];
     PREFIXES.iter().any(|p| name_lower.starts_with(p))
 }
+/// Resultado da varredura de uma única pasta de jogo.
+#[derive(Debug, Clone)]
+pub struct SingleGameScan {
+    pub folder: String,
+    pub title: String,
+    pub size_bytes: u64,
+    pub file_count: u64,
+    pub max_mtime: Option<u64>,
+    pub exe_candidates: Vec<String>,
+    pub exe_auto: Option<String>,
+    pub errors: Vec<String>,
+}
+
+/// Retorna `true` para pastas que devem ser ignoradas na raiz (começando com `.` ou `$`, etc.).
+pub fn is_ignored_folder_name(name: &str) -> bool {
+    is_ignored_root_dir(name)
+}
+
+/// Varre uma única pasta de jogo dentro de `root`, reaproveitando a detecção de exe do scanner.
+pub fn scan_single_game(root: &Path, folder: &str) -> Result<SingleGameScan, String> {
+    let scanned = scan_game(root, folder, None)?;
+    Ok(SingleGameScan {
+        title: clean_title(&scanned.folder),
+        folder: scanned.folder,
+        size_bytes: scanned.size_bytes,
+        file_count: scanned.file_count,
+        max_mtime: scanned.max_mtime,
+        exe_candidates: scanned.exe_candidates,
+        exe_auto: scanned.exe_auto,
+        errors: scanned.errors,
+    })
+}
+
+/// Gera um id único baseado em `title` sem colidir com `existing_ids`.
+pub fn make_unique_id(title: &str, existing_ids: &std::collections::HashSet<String>) -> String {
+    let mut base = slugify(title);
+    if base.is_empty() {
+        base = "jogo".to_string();
+    }
+    if !existing_ids.contains(&base) {
+        return base;
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{}-{}", base, n);
+        if !existing_ids.contains(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// Varre apenas `root/<folder>` e insere ou atualiza a entrada correspondente em `index`.
+pub fn upsert_scanned_game(
+    index: &mut Index,
+    root: &Path,
+    folder: &str,
+    preferred_id: Option<&str>,
+) -> Result<Game, String> {
+    let scanned = scan_single_game(root, folder)?;
+    if let Some(existing) = index.games.iter_mut().find(|g| g.folder == folder) {
+        existing.title = scanned.title;
+        existing.size_bytes = scanned.size_bytes;
+        existing.file_count = scanned.file_count;
+        existing.exe_candidates = scanned.exe_candidates;
+        existing.exe_auto = scanned.exe_auto;
+        existing.max_mtime = scanned.max_mtime;
+        return Ok(existing.clone());
+    }
+
+    let existing_ids: std::collections::HashSet<String> =
+        index.games.iter().map(|g| g.id.clone()).collect();
+    let id = match preferred_id {
+        Some(pid) if !pid.trim().is_empty() && !existing_ids.contains(pid) => pid.to_string(),
+        _ => make_unique_id(&scanned.title, &existing_ids),
+    };
+
+    let game = Game {
+        id,
+        folder: scanned.folder,
+        title: scanned.title,
+        size_bytes: scanned.size_bytes,
+        file_count: scanned.file_count,
+        exe_candidates: scanned.exe_candidates,
+        exe_auto: scanned.exe_auto,
+        exe_override: None,
+        save_paths: Vec::new(),
+        cover: None,
+        playtime_secs: 0,
+        max_mtime: scanned.max_mtime,
+        skip_save_discovery: false,
+    };
+    index.games.push(game.clone());
+    index.games.sort_by(|a, b| {
+        a.title
+            .to_lowercase()
+            .cmp(&b.title.to_lowercase())
+            .then_with(|| a.folder.cmp(&b.folder))
+    });
+    Ok(game)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

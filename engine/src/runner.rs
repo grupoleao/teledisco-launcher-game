@@ -267,6 +267,58 @@ pub fn play_with_events(
         Err(RunnerError::Spawn("play só funciona no Windows".to_string()))
     }
 }
+
+/// Executa um jogo já presente no SSD (`local_only` ou `uploading`) sem `stage_in`.
+pub fn play_local_only(
+    config: &Config,
+    id: &str,
+    folder: &str,
+    exe_rel: &str,
+    cancel: Arc<AtomicBool>,
+    on_phase: &mut dyn FnMut(PlayPhase),
+) -> Result<PlayReport, RunnerError> {
+    let cache_root = Path::new(&config.cache_root);
+    let exe_path = cache_root.join(folder).join(exe_rel);
+    if !exe_path.is_file() {
+        return Err(RunnerError::ExeMissing(format!(
+            "executável '{}' não existe no cache",
+            exe_path.display()
+        )));
+    }
+
+    let mut state = load_cache_state(cache_root)?;
+    if let Some(entry) = state.entries.iter_mut().find(|e| e.id == id || e.folder == folder) {
+        entry.in_use = true;
+        entry.last_used = unix_now();
+    }
+    save_cache_state(cache_root, &state)?;
+
+    #[cfg(windows)]
+    {
+        let guard = PlayGuard {
+            cache_root: cache_root.to_path_buf(),
+            id: id.to_string(),
+        };
+        on_phase(PlayPhase::Running);
+        let (playtime, exit_code, still_active, cancelled) = run_process(&exe_path, &cancel)?;
+        drop(guard);
+        Ok(PlayReport {
+            id: id.to_string(),
+            playtime_secs: playtime,
+            exit_code,
+            still_active,
+            cancelled,
+            saves_synced: false,
+            save_conflicts: Vec::new(),
+            save_errors: Vec::new(),
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (cancel, on_phase);
+        Err(RunnerError::Spawn("play só funciona no Windows".to_string()))
+    }
+}
 #[cfg(windows)]
 fn run_process(
     exe_path: &Path,
@@ -577,6 +629,7 @@ mod tests {
                 cover: None,
                 playtime_secs: 0,
                 max_mtime: None,
+                skip_save_discovery: false,
             }],
         };
 

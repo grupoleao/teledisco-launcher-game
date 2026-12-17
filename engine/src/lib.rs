@@ -14,9 +14,11 @@ pub mod saves;
 pub mod scanner;
 
 pub use cache::{
-    apply_after_close, enforce_policy, free_space_bytes, list_orphans, load_cache_state,
-    plan_eviction, remove_game, save_cache_state, stage_in, unix_now, validate_folder_name,
-    CacheEntry, CacheEntryState, CacheError, CacheState, EnforceReport, RemoveReport, StageReport,
+    apply_after_close, enforce_policy, free_space_bytes, list_orphans,
+    list_unregistered_cache_folders, load_cache_state, plan_eviction, preload_game, remove_game,
+    save_cache_state, stage_in, unix_now, upload_new_game, upload_new_game_with_retry,
+    validate_folder_name, CacheEntry, CacheEntryState, CacheError, CacheState, EnforceReport,
+    RemoveReport, StageReport, UploadReport,
 };
 pub use config::{
     load_config, normalize_cache_root, save_config, validate_config, CachePolicy, Config,
@@ -24,16 +26,21 @@ pub use config::{
 };
 pub use index::{load_index, save_index, set_exe_override, Game, Index, IndexError};
 pub use runner::{
-    is_exe_running, play, play_with_events, recover_cache_entries, PlayPhase, PlayReport,
-    RecoveryReport, RunnerError,
+    is_exe_running, play, play_local_only, play_with_events, recover_cache_entries, PlayPhase,
+    PlayReport, RecoveryReport, RunnerError,
 };
 pub use saves::{
-    cloud_saves_root, find_auto_save_dirs, restore_user_saves, sync_all_saves, sync_auto_saves,
-    sync_newer, sync_user_saves, user_save_label, validate_user_save_path, SaveError, SyncReport,
+    add_user_save_path, cloud_saves_root, discover_save_candidates,
+    discover_save_candidates_in_roots, find_auto_save_dirs, is_noise_dir_name,
+    remove_user_save_path, restore_user_saves, sync_all_saves, sync_auto_saves, sync_newer,
+    sync_user_saves, user_save_label, validate_user_save_path, DiscoveryResult, SaveCandidate,
+    SaveError, SyncReport, SAVE_DISCOVERY_MAX_GROUPS, SAVE_DISCOVERY_NOISE_DIRS,
+    SAVE_DISCOVERY_TIMEOUT,
 };
 pub use scanner::{
-    check_stability_with, clean_title, measure_game_folder, scan_library, FolderSnapshot,
-    ScanError, ScanReport,
+    check_stability_with, clean_title, is_ignored_folder_name, make_unique_id,
+    measure_game_folder, scan_library, scan_single_game, upsert_scanned_game, FolderSnapshot,
+    ScanError, ScanReport, SingleGameScan,
 };
 
 use std::collections::VecDeque;

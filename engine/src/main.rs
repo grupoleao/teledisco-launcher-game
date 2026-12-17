@@ -1285,6 +1285,8 @@ fn cmd_cache_status(config_path: &Path) {
             let state = match e.state {
                 CacheEntryState::Staging => "staging",
                 CacheEntryState::Ready => "ready",
+                CacheEntryState::Uploading => "uploading",
+                CacheEntryState::LocalOnly => "local_only",
             };
             println!(
                 "{:<24} | {:>8.2} | {:<8} | {:<6} | {}",

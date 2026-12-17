@@ -8,12 +8,15 @@ let runningGameId = null;
 let activePlayGameId = null;
 let isScanning = false;
 let firstConfigPrompted = false;
+let currentPolicyMode = "limit_gb";
+let autoUploadNew = false;
 let lastBytesDone = 0;
 let lastBytesTime = 0;
 let lastProgressPayload = null;
 let stallTimerId = null;
 const saveSyncByGame = new Map();
 const saveDoneTimers = new Map();
+const cardTransfers = new Map();
 
 function formatGb(bytes) {
   return `${(bytes / BYTES_PER_GB).toFixed(2)} GB`;
@@ -214,7 +217,7 @@ async function startPlay(game) {
   setPlayBar("staging", "Preparando arquivos do jogo...");
 
   try {
-    await invoke("play_game", { id: game.id });
+    await invoke("play_game", { id: game.id, folder: game.folder || null });
   } catch (err) {
     if (stallTimerId) {
       clearInterval(stallTimerId);
@@ -224,6 +227,61 @@ async function startPlay(game) {
     setPlayBar("error", String(err));
     setPlayButtonsDisabled(false);
   }
+}
+
+async function preloadGame(game) {
+  const invoke = window.__TAURI__?.core?.invoke;
+  if (!invoke) {
+    return;
+  }
+  try {
+    cardTransfers.set(game.id, {
+      kind: "preload",
+      percent: 0,
+      filesDone: 0,
+      filesTotal: 0,
+      mbPerS: 0,
+    });
+    updateGameCard(game.id);
+    await invoke("preload_game_cmd", { id: game.id });
+  } catch (err) {
+    cardTransfers.delete(game.id);
+    updateGameCard(game.id);
+    showBanner(String(err), true);
+  }
+}
+
+async function uploadNewGame(game) {
+  const invoke = window.__TAURI__?.core?.invoke;
+  if (!invoke) {
+    return;
+  }
+  try {
+    cardTransfers.set(game.id, {
+      kind: "upload",
+      percent: 0,
+      filesDone: 0,
+      filesTotal: 0,
+      mbPerS: 0,
+    });
+    game.cache_status = "uploading";
+    updateGameCard(game.id);
+    await invoke("upload_new_game_cmd", { id: game.id, folder: game.folder });
+  } catch (err) {
+    cardTransfers.delete(game.id);
+    updateGameCard(game.id);
+    showBanner(String(err), true);
+  }
+}
+
+async function cancelCardTransfer(gameId) {
+  const invoke = window.__TAURI__?.core?.invoke;
+  if (!invoke) {
+    return;
+  }
+  try {
+    await invoke("cancel_transfer", { id: gameId });
+  } catch (_) {}
 }
 
 async function cancelPlay() {
@@ -245,20 +303,30 @@ async function removeFromCache(game) {
   if (!invoke) {
     return;
   }
+  const notInCloud =
+    game.cache_status === "new_ssd" ||
+    game.cache_status === "uploading" ||
+    game.cache_status === "local_only";
+
+  const msg = notInCloud
+    ? `Remover "${game.title}" do SSD? Atenção: este jogo ainda não está na nuvem e será apagado permanentemente.`
+    : `Remover "${game.title}" do cache SSD? Os arquivos na nuvem não serão apagados.`;
+
   const askConfirm = window.__TAURI__?.dialog?.confirm;
   const confirmed = askConfirm
-    ? await askConfirm(`Remover "${game.title}" do cache SSD? Os arquivos na nuvem não serão apagados.`, {
-        title: "Remover do SSD",
-        kind: "warning",
-      })
-    : window.confirm(`Remover "${game.title}" do cache SSD?`);
+    ? await askConfirm(msg, { title: "Remover do SSD", kind: "warning" })
+    : window.confirm(msg);
 
   if (!confirmed) {
     return;
   }
 
   try {
-    await invoke("remove_from_cache", { id: game.id });
+    await invoke("remove_from_cache", {
+      id: game.id,
+      folder: game.folder || null,
+      force: notInCloud,
+    });
     showBanner(`"${game.title}" removido do SSD.`);
     await loadGames();
   } catch (err) {
@@ -272,6 +340,15 @@ function statusPillInfo(cacheStatus) {
   }
   if (cacheStatus === "staging") {
     return { label: "Transferindo", cls: "staging" };
+  }
+  if (cacheStatus === "new_ssd") {
+    return { label: "Novo no SSD", cls: "new_ssd" };
+  }
+  if (cacheStatus === "uploading") {
+    return { label: "Enviando...", cls: "uploading" };
+  }
+  if (cacheStatus === "local_only") {
+    return { label: "Só no SSD", cls: "local_only" };
   }
   return { label: "Na Nuvem", cls: "cloud" };
 }
@@ -374,6 +451,63 @@ function buildCardElement(game) {
   info.appendChild(top);
   info.appendChild(meta);
 
+  if (game.cache_status !== "new_ssd" && game.cache_status !== "uploading" && game.cache_status !== "local_only") {
+    const savesBox = document.createElement("div");
+    savesBox.className = "card-saves";
+
+    const savesHeader = document.createElement("div");
+    savesHeader.className = "card-saves-header";
+
+    const autoDirs = Array.isArray(game.auto_save_dirs) ? game.auto_save_dirs : [];
+    const userPaths = Array.isArray(game.user_save_paths) ? game.user_save_paths : [];
+    const allLabels = [...autoDirs, ...userPaths];
+
+    const savesLabel = document.createElement("span");
+    if (allLabels.length === 0) {
+      savesLabel.className = "saves-unconfigured";
+      savesLabel.textContent = "Saves: não configurado";
+    } else {
+      savesLabel.textContent = `Saves: ${allLabels.join(", ")}`;
+    }
+
+    const addSaveBtn = document.createElement("button");
+    addSaveBtn.type = "button";
+    addSaveBtn.className = "btn-xs";
+    addSaveBtn.textContent = "Adicionar pasta";
+    addSaveBtn.addEventListener("click", () => addSavePath(game));
+
+    savesHeader.appendChild(savesLabel);
+    savesHeader.appendChild(addSaveBtn);
+    savesBox.appendChild(savesHeader);
+
+    if (userPaths.length > 0) {
+      const list = document.createElement("div");
+      list.className = "card-saves-list";
+      for (const sp of userPaths) {
+        const row = document.createElement("div");
+        row.className = "save-path-item";
+
+        const pathSpan = document.createElement("span");
+        pathSpan.className = "save-path-text";
+        pathSpan.textContent = sp;
+        pathSpan.title = sp;
+
+        const rmBtn = document.createElement("button");
+        rmBtn.type = "button";
+        rmBtn.className = "btn-xs danger";
+        rmBtn.textContent = "Remover";
+        rmBtn.addEventListener("click", () => removeSavePath(game, sp));
+
+        row.appendChild(pathSpan);
+        row.appendChild(rmBtn);
+        list.appendChild(row);
+      }
+      savesBox.appendChild(list);
+    }
+
+    info.appendChild(savesBox);
+  }
+
   if (syncState?.phase === "syncing") {
     const syncBox = document.createElement("div");
     syncBox.className = "card-save-sync";
@@ -411,6 +545,40 @@ function buildCardElement(game) {
     info.appendChild(syncBox);
   }
 
+  const cardTransfer = cardTransfers.get(game.id);
+  if (cardTransfer) {
+    const trBox = document.createElement("div");
+    trBox.className = "card-save-sync";
+
+    const header = document.createElement("div");
+    header.className = "card-save-sync-header";
+
+    const label = document.createElement("span");
+    label.className = "card-save-sync-label";
+    label.textContent = cardTransfer.kind === "upload" ? "Enviando..." : "Pré-carregando...";
+
+    const filesDone = Number(cardTransfer.filesDone || 0);
+    const filesTotal = Number(cardTransfer.filesTotal || 0);
+    const speed = Number(cardTransfer.mbPerS || 0).toFixed(1);
+    const countSpan = document.createElement("span");
+    countSpan.textContent = `arquivos ${filesDone} de ${filesTotal} • ${speed} MB/s`;
+
+    header.appendChild(label);
+    header.appendChild(countSpan);
+
+    const track = document.createElement("div");
+    track.className = "card-save-track";
+    const fill = document.createElement("div");
+    fill.className = "card-save-fill";
+    const pct = Math.max(0, Math.min(100, Number(cardTransfer.percent) || 0));
+    fill.style.width = `${pct.toFixed(1)}%`;
+    track.appendChild(fill);
+
+    trBox.appendChild(header);
+    trBox.appendChild(track);
+    info.appendChild(trBox);
+  }
+
   const actions = document.createElement("div");
   actions.className = "card-actions";
 
@@ -438,12 +606,43 @@ function buildCardElement(game) {
   playBtn.addEventListener("click", () => startPlay(game));
   actions.appendChild(playBtn);
 
+  if (cardTransfer) {
+    const cancelTrBtn = document.createElement("button");
+    cancelTrBtn.type = "button";
+    cancelTrBtn.className = "btn-cancel-sm";
+    cancelTrBtn.textContent = "Cancelar";
+    cancelTrBtn.addEventListener("click", () => cancelCardTransfer(game.id));
+    actions.appendChild(cancelTrBtn);
+  } else if (game.cache_status === "new_ssd" || game.cache_status === "local_only") {
+    const uploadBtn = document.createElement("button");
+    uploadBtn.type = "button";
+    uploadBtn.className = "btn-secondary";
+    uploadBtn.textContent = "Enviar para a nuvem";
+    uploadBtn.disabled = isThisRunning;
+    uploadBtn.addEventListener("click", () => uploadNewGame(game));
+    actions.appendChild(uploadBtn);
+  } else if (game.cache_status === "cloud") {
+    const preloadBtn = document.createElement("button");
+    preloadBtn.type = "button";
+    preloadBtn.className = "btn-secondary";
+    preloadBtn.textContent = "Pré-carregar no SSD";
+    if (currentPolicyMode === "none") {
+      preloadBtn.disabled = true;
+      preloadBtn.title =
+        "No modo sem cache o jogo seria apagado em seguida; mude a política nas Configurações";
+    } else {
+      preloadBtn.disabled = isPlaying || waitingUpload;
+    }
+    preloadBtn.addEventListener("click", () => preloadGame(game));
+    actions.appendChild(preloadBtn);
+  }
+
   if (game.cache_status !== "cloud") {
     const removeBtn = document.createElement("button");
     removeBtn.type = "button";
     removeBtn.className = "btn-remove";
     removeBtn.textContent = "Remover do SSD";
-    removeBtn.disabled = isPlaying || isThisRunning;
+    removeBtn.disabled = isPlaying || isThisRunning || Boolean(cardTransfer);
     removeBtn.addEventListener("click", () => removeFromCache(game));
     actions.appendChild(removeBtn);
   }
@@ -495,6 +694,8 @@ async function loadGames(preserveBanner = false) {
     const res = await invoke("list_games");
     allGames = Array.isArray(res.games) ? res.games : [];
     runningGameId = res.running_game_id || null;
+    currentPolicyMode = res.policy_mode || "limit_gb";
+    autoUploadNew = Boolean(res.auto_upload_new);
     if (runningGameId) {
       isPlaying = true;
     }
@@ -505,6 +706,7 @@ async function loadGames(preserveBanner = false) {
     }
 
     renderGames();
+    maybeStartNextAutoUpload();
 
     if (!res.config_found && !firstConfigPrompted) {
       firstConfigPrompted = true;
@@ -584,10 +786,12 @@ async function openSettings() {
         document.getElementById("cfg-threads").value = String(cfg.threads || 8);
         document.getElementById("cfg-policy-mode").value = cfg.policy_mode || "limit_gb";
         document.getElementById("cfg-policy-value").value = String(cfg.policy_value || 80);
+        document.getElementById("cfg-auto-upload-new").checked = Boolean(cfg.auto_upload_new);
       } else {
         document.getElementById("cfg-threads").value = "8";
         document.getElementById("cfg-policy-mode").value = "limit_gb";
         document.getElementById("cfg-policy-value").value = "80";
+        document.getElementById("cfg-auto-upload-new").checked = false;
       }
     } catch (err) {
       errBox.textContent = String(err);
@@ -632,6 +836,7 @@ async function saveSettings(event) {
     threads: Number(document.getElementById("cfg-threads").value) || 0,
     policy_mode: document.getElementById("cfg-policy-mode").value,
     policy_value: Number(document.getElementById("cfg-policy-value").value) || 0,
+    auto_upload_new: document.getElementById("cfg-auto-upload-new").checked,
   };
 
   saveBtn.disabled = true;
@@ -688,6 +893,148 @@ async function scanLibrary() {
   }
 }
 
+let currentDiscovery = null;
+
+async function addSavePath(game) {
+  const invoke = window.__TAURI__?.core?.invoke;
+  const openDialog = window.__TAURI__?.dialog?.open;
+  if (!invoke || !openDialog) {
+    return;
+  }
+  const selected = await openDialog({ directory: true, multiple: false });
+  if (typeof selected !== "string" || !selected) {
+    return;
+  }
+  try {
+    const res = await invoke("add_game_save_path", { id: game.id, path: selected });
+    game.auto_save_dirs = res.auto_save_dirs || [];
+    game.user_save_paths = res.user_save_paths || [];
+    updateGameCard(game.id);
+  } catch (err) {
+    showBanner(String(err), true);
+  }
+}
+
+async function removeSavePath(game, path) {
+  const invoke = window.__TAURI__?.core?.invoke;
+  if (!invoke) {
+    return;
+  }
+  try {
+    const res = await invoke("remove_game_save_path", { id: game.id, path });
+    game.auto_save_dirs = res.auto_save_dirs || [];
+    game.user_save_paths = res.user_save_paths || [];
+    updateGameCard(game.id);
+  } catch (err) {
+    showBanner(String(err), true);
+  }
+}
+
+function openSaveDiscoveryModal(payload) {
+  currentDiscovery = payload;
+  const modal = document.getElementById("save-discovery-modal");
+  const subtitle = document.getElementById("discovery-subtitle");
+  const list = document.getElementById("discovery-list");
+  const skipBox = document.getElementById("discovery-skip-future");
+  const errBox = document.getElementById("discovery-error");
+
+  subtitle.textContent = `Estes arquivos mudaram durante o jogo "${payload.game_title}". Quer sincronizar algum como save?`;
+  skipBox.checked = false;
+  errBox.classList.add("hidden");
+  errBox.textContent = "";
+  list.innerHTML = "";
+
+  for (const cand of payload.candidates || []) {
+    const label = document.createElement("label");
+    label.className = "discovery-item";
+
+    const left = document.createElement("div");
+    left.className = "discovery-item-left";
+
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.value = cand.path;
+
+    const pathSpan = document.createElement("span");
+    pathSpan.className = "discovery-path";
+    pathSpan.textContent = cand.path;
+
+    left.appendChild(cb);
+    left.appendChild(pathSpan);
+
+    const meta = document.createElement("span");
+    meta.className = "discovery-meta";
+    meta.textContent = `${formatMb(cand.size_bytes)} (${cand.file_count} arq.)`;
+
+    label.appendChild(left);
+    label.appendChild(meta);
+    list.appendChild(label);
+  }
+
+  modal.classList.remove("hidden");
+}
+
+async function closeSaveDiscoveryModal(applySkip = true) {
+  const invoke = window.__TAURI__?.core?.invoke;
+  const modal = document.getElementById("save-discovery-modal");
+  const skip = document.getElementById("discovery-skip-future").checked;
+  if (applySkip && skip && invoke && currentDiscovery) {
+    try {
+      await invoke("apply_save_discovery", {
+        id: currentDiscovery.game_id,
+        paths: [],
+        skipFuture: true,
+      });
+    } catch (_) {}
+  }
+  currentDiscovery = null;
+  modal.classList.add("hidden");
+}
+
+async function submitSaveDiscovery() {
+  const invoke = window.__TAURI__?.core?.invoke;
+  if (!invoke || !currentDiscovery) {
+    return;
+  }
+  const errBox = document.getElementById("discovery-error");
+  errBox.classList.add("hidden");
+
+  const checked = Array.from(
+    document.querySelectorAll('#discovery-list input[type="checkbox"]:checked')
+  ).map((el) => el.value);
+  const skipFuture = document.getElementById("discovery-skip-future").checked;
+
+  try {
+    const res = await invoke("apply_save_discovery", {
+      id: currentDiscovery.game_id,
+      paths: checked,
+      skipFuture,
+    });
+    const game = allGames.find((g) => g.id === currentDiscovery.game_id);
+    if (game) {
+      game.auto_save_dirs = res.auto_save_dirs || [];
+      game.user_save_paths = res.user_save_paths || [];
+      updateGameCard(game.id);
+    }
+    await closeSaveDiscoveryModal(false);
+  } catch (err) {
+    errBox.textContent = String(err);
+    errBox.classList.remove("hidden");
+  }
+}
+
+function maybeStartNextAutoUpload() {
+  if (!autoUploadNew || isPlaying || cardTransfers.size > 0) {
+    return;
+  }
+  const next = allGames.find(
+    (g) => g.cache_status === "new_ssd" || g.cache_status === "local_only"
+  );
+  if (next) {
+    uploadNewGame(next);
+  }
+}
+
 function setupEvents() {
   const listen = window.__TAURI__?.event?.listen;
   if (!listen) {
@@ -697,6 +1044,65 @@ function setupEvents() {
   listen("stage-progress", (event) => {
     if (event?.payload) {
       updateProgressUI(event.payload);
+    }
+  });
+
+  listen("transfer-progress", (event) => {
+    const p = event?.payload;
+    if (!p) {
+      return;
+    }
+    const key = p.orig_id && allGames.some((g) => g.id === p.orig_id) ? p.orig_id : p.id;
+    cardTransfers.set(key, {
+      kind: p.kind,
+      percent: p.percent,
+      filesDone: p.files_done,
+      filesTotal: p.files_total,
+      mbPerS: p.mb_per_s,
+    });
+    updateGameCard(key);
+  });
+
+  listen("transfer-finished", (event) => {
+    const p = event?.payload;
+    if (!p) {
+      return;
+    }
+    const key = p.orig_id && allGames.some((g) => g.id === p.orig_id) ? p.orig_id : p.id;
+    cardTransfers.delete(key);
+    if (p.cache_summary) {
+      renderCacheSummary(p.cache_summary);
+    }
+    const game = allGames.find((g) => g.id === key);
+    if (game) {
+      if (p.id && p.id !== game.id) {
+        const oldId = game.id;
+        game.id = p.id;
+        const cardEl = document.querySelector(`.card[data-game-id="${CSS.escape(oldId)}"]`);
+        if (cardEl) {
+          cardEl.dataset.gameId = p.id;
+        }
+      }
+      if (p.cache_status) {
+        game.cache_status = p.cache_status;
+      }
+      if (p.ok) {
+        game.is_stable = true;
+      }
+      updateGameCard(game.id);
+    }
+    if (p.message) {
+      showBanner(p.message, !p.ok && !p.cancelled);
+    }
+    if (!p.cancelled) {
+      maybeStartNextAutoUpload();
+    }
+  });
+
+  listen("save-discovery-candidates", (event) => {
+    const payload = event?.payload;
+    if (payload && Array.isArray(payload.candidates) && payload.candidates.length > 0) {
+      openSaveDiscoveryModal(payload);
     }
   });
 
@@ -832,6 +1238,9 @@ document.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("pick-cache-btn").addEventListener("click", () => pickFolder("cfg-cache-root"));
   document.getElementById("settings-form").addEventListener("submit", saveSettings);
   document.getElementById("cancel-play-btn").addEventListener("click", cancelPlay);
+  document.getElementById("close-discovery-btn").addEventListener("click", () => closeSaveDiscoveryModal(true));
+  document.getElementById("ignore-discovery-btn").addEventListener("click", () => closeSaveDiscoveryModal(true));
+  document.getElementById("save-discovery-btn").addEventListener("click", submitSaveDiscovery);
 
   setupEvents();
   const showedRecoveryBanner = await recoverOnStartup();

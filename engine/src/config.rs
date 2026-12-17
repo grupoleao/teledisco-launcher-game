@@ -55,6 +55,8 @@ pub struct Config {
     pub threads: usize,
     pub buffer_mb: usize,
     pub cache_policy: CachePolicy,
+    #[serde(default)]
+    pub auto_upload_new: bool,
 }
 
 impl Config {
@@ -67,6 +69,7 @@ impl Config {
             threads: DEFAULT_THREADS,
             buffer_mb: DEFAULT_BUFFER_MB,
             cache_policy: CachePolicy::default(),
+            auto_upload_new: false,
         }
     }
 }

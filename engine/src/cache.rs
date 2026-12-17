@@ -25,6 +25,8 @@ pub const SPACE_SLACK_BYTES: u64 = 1024 * 1024 * 1024;
 pub enum CacheEntryState {
     Staging,
     Ready,
+    Uploading,
+    LocalOnly,
 }
 
 /// Uma entrada no registro do cache.
@@ -246,6 +248,8 @@ pub fn resolve_cache_path(cache_root: &Path, folder: &str) -> Result<PathBuf, Ca
 fn is_protected(entry: &CacheEntry, protected_ids: &[String]) -> bool {
     protected_ids.contains(&entry.id)
         || entry.state == CacheEntryState::Staging
+        || entry.state == CacheEntryState::Uploading
+        || entry.state == CacheEntryState::LocalOnly
         || entry.in_use
         || entry.pending_saves
 }
@@ -483,7 +487,16 @@ pub fn stage_in(
         registry
             .entries
             .iter()
-            .filter(|e| e.in_use || e.pending_saves || e.state == CacheEntryState::Staging)
+            .filter(|e| {
+                e.in_use
+                    || e.pending_saves
+                    || matches!(
+                        e.state,
+                        CacheEntryState::Staging
+                            | CacheEntryState::Uploading
+                            | CacheEntryState::LocalOnly
+                    )
+            })
             .map(|e| e.id.clone()),
     );
     let evict = plan_eviction(
@@ -688,6 +701,232 @@ pub fn list_orphans(cache_root: &Path, registry: &CacheState) -> Result<Vec<Stri
     }
     Ok(orphans)
 }
+/// Resultado do envio de um jogo novo do SSD para a nuvem.
+#[derive(Debug)]
+pub struct UploadReport {
+    pub id: String,
+    pub folder: String,
+    pub completed: bool,
+    pub cancelled: bool,
+    pub report: Report,
+}
+
+/// Lista subpastas diretas de `cache_root` que não estão no `cache_state`,
+/// ignorando nomes começando com `.` ou `$`, `System Volume Information` e arquivos `.cstage.part`.
+pub fn list_unregistered_cache_folders(
+    cache_root: &Path,
+    registry: &CacheState,
+) -> Result<Vec<String>, CacheError> {
+    if !cache_root.is_dir() {
+        return Ok(Vec::new());
+    }
+    let known: HashSet<String> = registry.entries.iter().map(|e| e.folder.clone()).collect();
+    let mut found = Vec::new();
+    for entry in fs::read_dir(cache_root).map_err(CacheError::Io)? {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == CACHE_STATE_FILE
+            || name == format!("{}.tmp", CACHE_STATE_FILE)
+            || name.ends_with(".cstage.part")
+            || name.starts_with('.')
+            || name.starts_with('$')
+            || name.eq_ignore_ascii_case("System Volume Information")
+        {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_dir() {
+            continue;
+        }
+        if !known.contains(&name) {
+            found.push(name);
+        }
+    }
+    found.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    Ok(found)
+}
+
+/// Envia um jogo do SSD (`cache_root/<folder>`) para a nuvem (`library_root/<folder>`).
+///
+/// Se o jogo ainda não estava registrado (primeira adoção) e `library_root/<folder>` já existe,
+/// recusa pedindo para renomear. Registra `uploading` antes de copiar, verifica integridade ao
+/// terminar (tentando mais 3 vezes com `retry_delay`) e só então marca `ready`. Em cancelamento
+/// ou falha, marca `local_only`.
+pub fn upload_new_game_with_retry(
+    config: &Config,
+    id: &str,
+    folder: &str,
+    cancel: Arc<AtomicBool>,
+    on_progress: &mut dyn FnMut(&Progress),
+    retry_delay: std::time::Duration,
+) -> Result<UploadReport, CacheError> {
+    let cache_root = Path::new(&config.cache_root);
+    let library_root = Path::new(&config.library_root);
+    let src = resolve_cache_path(cache_root, folder)?;
+    if !src.is_dir() {
+        return Err(CacheError::GameNotFound(format!(
+            "pasta '{}' não encontrada no cache SSD",
+            folder
+        )));
+    }
+    if !library_root.is_dir() {
+        return Err(CacheError::Invalid(format!(
+            "biblioteca não encontrada: {} (a unidade T: está montada?)",
+            library_root.display()
+        )));
+    }
+
+    let dst = library_root.join(folder);
+    let mut registry = load_cache_state(cache_root)?;
+    let existing_resumable = registry.entries.iter().any(|e| {
+        (e.id == id || e.folder == folder)
+            && matches!(e.state, CacheEntryState::LocalOnly | CacheEntryState::Uploading)
+    });
+
+    if !existing_resumable && dst.exists() {
+        return Err(CacheError::Invalid(format!(
+            "Já existe uma pasta '{}' na nuvem. Renomeie a pasta no SSD antes de enviar para não mesclar nem sobrescrever.",
+            folder
+        )));
+    }
+
+    let now = unix_now();
+    let size = dir_size(&src);
+    match registry
+        .entries
+        .iter_mut()
+        .find(|e| e.id == id || e.folder == folder)
+    {
+        Some(e) => {
+            e.id = id.to_string();
+            e.folder = folder.to_string();
+            e.size_bytes = size;
+            e.state = CacheEntryState::Uploading;
+            e.last_used = now;
+        }
+        None => {
+            registry.entries.push(CacheEntry {
+                id: id.to_string(),
+                folder: folder.to_string(),
+                size_bytes: size,
+                state: CacheEntryState::Uploading,
+                last_used: now,
+                staged_at: now,
+                in_use: false,
+                pending_saves: false,
+            });
+        }
+    }
+    save_cache_state(cache_root, &registry)?;
+
+    let opts = Options {
+        threads: config.threads,
+        buffer_size: config.buffer_mb.saturating_mul(1024 * 1024),
+        mtime_tolerance_secs: 2,
+    };
+
+    let report = match copy_tree(&src, &dst, &opts, Arc::clone(&cancel), on_progress) {
+        Ok(r) => r,
+        Err(e) => {
+            set_entry_state(cache_root, id, CacheEntryState::LocalOnly)?;
+            return Err(CacheError::Io(e));
+        }
+    };
+
+    if report.cancelled || !report.failed.is_empty() {
+        set_entry_state(cache_root, id, CacheEntryState::LocalOnly)?;
+        return Ok(UploadReport {
+            id: id.to_string(),
+            folder: folder.to_string(),
+            completed: false,
+            cancelled: report.cancelled,
+            report,
+        });
+    }
+
+    // Verifica integridade (cache -> nuvem), tentando mais 3 vezes com `retry_delay`.
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match verify_cache_integrity(&src, &dst) {
+            Ok(()) => {
+                last_err = None;
+                break;
+            }
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 3 && !retry_delay.is_zero() {
+                    if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    std::thread::sleep(retry_delay);
+                }
+            }
+        }
+    }
+
+    if let Some(err) = last_err {
+        set_entry_state(cache_root, id, CacheEntryState::LocalOnly)?;
+        return Err(err);
+    }
+
+    set_entry_state(cache_root, id, CacheEntryState::Ready)?;
+    Ok(UploadReport {
+        id: id.to_string(),
+        folder: folder.to_string(),
+        completed: true,
+        cancelled: false,
+        report,
+    })
+}
+
+/// Versão padrão de `upload_new_game_with_retry` com espera de 30 s entre retentativas de verificação.
+pub fn upload_new_game(
+    config: &Config,
+    id: &str,
+    folder: &str,
+    cancel: Arc<AtomicBool>,
+    on_progress: &mut dyn FnMut(&Progress),
+) -> Result<UploadReport, CacheError> {
+    upload_new_game_with_retry(
+        config,
+        id,
+        folder,
+        cancel,
+        on_progress,
+        std::time::Duration::from_secs(30),
+    )
+}
+
+fn set_entry_state(cache_root: &Path, id: &str, new_state: CacheEntryState) -> Result<(), CacheError> {
+    let mut registry = load_cache_state(cache_root)?;
+    if let Some(e) = registry.entries.iter_mut().find(|e| e.id == id) {
+        e.state = new_state;
+    }
+    save_cache_state(cache_root, &registry)
+}
+
+/// Pré-carrega um jogo no SSD (`stage_in`) sem executar, recusando em modo `none`.
+pub fn preload_game(
+    config: &Config,
+    index: &Index,
+    id: &str,
+    cancel: Arc<AtomicBool>,
+    on_progress: &mut dyn FnMut(&Progress),
+) -> Result<StageReport, CacheError> {
+    if matches!(config.cache_policy, CachePolicy::None) {
+        return Err(CacheError::Invalid(
+            "No modo sem cache o jogo seria apagado em seguida; mude a política nas Configurações."
+                .to_string(),
+        ));
+    }
+    stage_in(config, index, id, cancel, on_progress)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -764,6 +1003,7 @@ mod tests {
                     cover: None,
                     playtime_secs: 0,
                     max_mtime: None,
+                    skip_save_discovery: false,
                 })
                 .collect(),
         }
@@ -1084,6 +1324,192 @@ mod tests {
         // Tudo igual -> ok
         fs::write(dst.join("b.bin"), b"abc").unwrap();
         verify_cache_integrity(&src, &dst).unwrap();
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn list_unregistered_cache_folders_ignores_dot_dollar_and_registered() {
+        let base = temp_dir("unreg_list");
+        let cache = base.join("cache");
+        fs::create_dir_all(cache.join(".hidden")).unwrap();
+        fs::create_dir_all(cache.join("$RECYCLE.BIN")).unwrap();
+        fs::create_dir_all(cache.join("RegisteredGame")).unwrap();
+        fs::create_dir_all(cache.join("NewLocalGame")).unwrap();
+        fs::write(cache.join("temp.cstage.part"), b"x").unwrap();
+
+        let reg = state(vec![entry("reg", "RegisteredGame", 10, 100)]);
+        let found = list_unregistered_cache_folders(&cache, &reg).unwrap();
+        assert_eq!(found, vec!["NewLocalGame".to_string()]);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn upload_new_game_refuses_existing_cloud_folder() {
+        let base = temp_dir("upload_exists");
+        let lib = base.join("lib");
+        let cache = base.join("cache");
+        write_file(&lib, "GameA/old.txt", b"cloud");
+        write_file(&cache, "GameA/new.txt", b"local");
+
+        let config = make_config(&lib, &cache);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut cb = |_p: &Progress| {};
+        let err = upload_new_game_with_retry(
+            &config,
+            "game-a",
+            "GameA",
+            cancel,
+            &mut cb,
+            std::time::Duration::ZERO,
+        )
+        .unwrap_err();
+        assert!(matches!(err, CacheError::Invalid(_)));
+        assert_eq!(fs::read(lib.join("GameA").join("old.txt")).unwrap(), b"cloud");
+        assert!(!lib.join("GameA").join("new.txt").exists());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn upload_new_game_copies_verifies_and_marks_ready() {
+        let base = temp_dir("upload_ok");
+        let lib = base.join("lib");
+        let cache = base.join("cache");
+        fs::create_dir_all(&lib).unwrap();
+        write_file(&cache, "LocalGame/game.exe", b"MZ");
+        write_file(&cache, "LocalGame/data.bin", b"123456");
+
+        let config = make_config(&lib, &cache);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut cb = |_p: &Progress| {};
+        let rep = upload_new_game_with_retry(
+            &config,
+            "local-game",
+            "LocalGame",
+            cancel,
+            &mut cb,
+            std::time::Duration::ZERO,
+        )
+        .unwrap();
+        assert!(rep.completed);
+        assert!(lib.join("LocalGame").join("game.exe").is_file());
+        assert!(lib.join("LocalGame").join("data.bin").is_file());
+        let reg = load_cache_state(&cache).unwrap();
+        assert_eq!(reg.entries[0].state, CacheEntryState::Ready);
+        assert!(reg.entries[0].last_used > 0);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn upload_cancelled_marks_local_only_and_protects_from_eviction() {
+        let base = temp_dir("upload_cancel");
+        let lib = base.join("lib");
+        let cache = base.join("cache");
+        fs::create_dir_all(&lib).unwrap();
+        write_file(&cache, "LocalGame/a.bin", b"12345");
+
+        let config = make_config(&lib, &cache);
+        let cancel = Arc::new(AtomicBool::new(true));
+        let mut cb = |_p: &Progress| {};
+        let rep = upload_new_game_with_retry(
+            &config,
+            "local-game",
+            "LocalGame",
+            cancel,
+            &mut cb,
+            std::time::Duration::ZERO,
+        )
+        .unwrap();
+        assert!(!rep.completed);
+        assert!(rep.cancelled);
+
+        let reg = load_cache_state(&cache).unwrap();
+        assert_eq!(reg.entries[0].state, CacheEntryState::LocalOnly);
+
+        let evict = plan_eviction(&reg, &CachePolicy::None, 0, &[], 1000).unwrap();
+        assert!(evict.is_empty(), "local_only nunca pode entrar no plan_eviction");
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn lru_eviction_uses_last_used_not_playtime() {
+        // Jogo com muito tempo jogado aberto há mais tempo (last_used = 100)
+        // deve sair antes de jogo com pouco tempo jogado aberto ontem (last_used = 900).
+        let old_high_playtime = entry("old-heavy", "OldHeavy", 3 * GB, 100);
+        let recent_low_playtime = entry("recent-light", "RecentLight", 3 * GB, 900);
+        let reg = state(vec![recent_low_playtime, old_high_playtime]);
+
+        let evict = plan_eviction(
+            &reg,
+            &CachePolicy::LimitGb { gb: 5 },
+            0,
+            &[],
+            1000,
+        )
+        .unwrap();
+        assert_eq!(evict, vec!["old-heavy".to_string()]);
+    }
+
+    #[test]
+    fn preload_game_copies_and_marks_ready_with_last_used_without_running() {
+        let base = temp_dir("preload_ok");
+        let lib = base.join("lib");
+        let cache = base.join("cache");
+        write_file(&lib, "GameA/game.exe", b"MZ");
+        write_file(&lib, "GameA/data.bin", b"hello");
+
+        let index = make_index(&lib, &[("GameA", 7)]);
+        let config = make_config(&lib, &cache);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut cb = |_p: &Progress| {};
+        let rep = preload_game(&config, &index, "GameA", cancel, &mut cb).unwrap();
+        assert!(rep.ready);
+        assert!(cache.join("GameA").join("game.exe").is_file());
+        let reg = load_cache_state(&cache).unwrap();
+        assert_eq!(reg.entries[0].state, CacheEntryState::Ready);
+        assert!(reg.entries[0].last_used > 0);
+        assert!(!reg.entries[0].in_use);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn preload_game_refused_in_none_mode() {
+        let base = temp_dir("preload_none");
+        let lib = base.join("lib");
+        let cache = base.join("cache");
+        write_file(&lib, "GameA/a.bin", b"x");
+        let index = make_index(&lib, &[("GameA", 1)]);
+        let mut config = make_config(&lib, &cache);
+        config.cache_policy = CachePolicy::None;
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut cb = |_p: &Progress| {};
+        let err = preload_game(&config, &index, "GameA", cancel, &mut cb).unwrap_err();
+        assert!(matches!(err, CacheError::Invalid(_)));
+        assert!(!cache.join("GameA").exists());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn preload_game_over_limit_evicts_nothing() {
+        let base = temp_dir("preload_limit");
+        let lib = base.join("lib");
+        let cache = base.join("cache");
+        write_file(&lib, "SmallGame/a.bin", b"x");
+        write_file(&lib, "HugeGame/h.bin", b"y");
+
+        let index = make_index(&lib, &[("SmallGame", 10), ("HugeGame", 5 * GB)]);
+        let mut config = make_config(&lib, &cache);
+        config.cache_policy = CachePolicy::LimitGb { gb: 2 };
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut cb = |_p: &Progress| {};
+        preload_game(&config, &index, "SmallGame", cancel, &mut cb).unwrap();
+
+        let cancel2 = Arc::new(AtomicBool::new(false));
+        let mut cb2 = |_p: &Progress| {};
+        let err = preload_game(&config, &index, "HugeGame", cancel2, &mut cb2).unwrap_err();
+        assert!(matches!(err, CacheError::JogoMaiorQueOTeto));
+        assert!(cache.join("SmallGame").exists(), "não deve apagar nada ao falhar por teto");
         fs::remove_dir_all(&base).unwrap();
     }
 }

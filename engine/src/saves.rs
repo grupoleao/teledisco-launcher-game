@@ -2,12 +2,13 @@
 
 use crate::config::Config;
 use crate::index::Index;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 /// Tolerância de mtime na comparação (2 s).
 const MTIME_TOLERANCE_SECS: u64 = 2;
@@ -372,6 +373,263 @@ pub fn sync_all_saves(config: &Config, index: &Index, id: &str, cancel: &AtomicB
     report.merge(sync_user_saves(config, &game.folder, &game.save_paths, cancel));
     report
 }
+
+/// Adiciona um caminho de save externo ao jogo no índice, validando contra raiz/library/cache.
+pub fn add_user_save_path(
+    index: &mut Index,
+    id: &str,
+    path: &Path,
+    library_root: &Path,
+    cache_root: &Path,
+) -> Result<String, SaveError> {
+    validate_user_save_path(path, library_root, cache_root)?;
+    let normalized = path.to_string_lossy().trim().to_string();
+    if normalized.is_empty() {
+        return Err(SaveError::Invalid("caminho de save vazio".to_string()));
+    }
+    let game = index
+        .games
+        .iter_mut()
+        .find(|g| g.id == id)
+        .ok_or_else(|| SaveError::Invalid(format!("jogo '{}' não encontrado no índice", id)))?;
+    if !game
+        .save_paths
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(&normalized))
+    {
+        game.save_paths.push(normalized.clone());
+    }
+    Ok(normalized)
+}
+
+/// Remove um caminho de save externo do jogo no índice.
+pub fn remove_user_save_path(index: &mut Index, id: &str, path: &str) -> Result<bool, SaveError> {
+    let game = index
+        .games
+        .iter_mut()
+        .find(|g| g.id == id)
+        .ok_or_else(|| SaveError::Invalid(format!("jogo '{}' não encontrado no índice", id)))?;
+    let before = game.save_paths.len();
+    game.save_paths
+        .retain(|existing| !existing.eq_ignore_ascii_case(path.trim()));
+    Ok(game.save_paths.len() < before)
+}
+
+/// Limite máximo de pastas candidatas retornadas na descoberta de saves.
+pub const SAVE_DISCOVERY_MAX_GROUPS: usize = 200;
+/// Tempo máximo de varredura na descoberta de saves.
+pub const SAVE_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Pastas de ruído ignoradas na descoberta de saves (minúsculas).
+pub const SAVE_DISCOVERY_NOISE_DIRS: [&str; 11] = [
+    "temp",
+    "cache",
+    "gpucache",
+    "code cache",
+    "crashpad",
+    "logs",
+    "d3dscache",
+    "nvidia",
+    "microsoft",
+    "packages",
+    "programs",
+];
+
+/// Retorna `true` se o nome da pasta for considerado ruído na descoberta de saves.
+pub fn is_noise_dir_name(name: &str) -> bool {
+    let lower = name.trim().to_lowercase();
+    SAVE_DISCOVERY_NOISE_DIRS.iter().any(|n| *n == lower)
+}
+
+/// Pasta candidata descoberta após fechar um jogo sem saves configurados.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveCandidate {
+    pub path: String,
+    pub size_bytes: u64,
+    pub file_count: u64,
+}
+
+/// Resultado da descoberta de saves.
+#[derive(Debug, Default, Clone)]
+pub struct DiscoveryResult {
+    pub candidates: Vec<SaveCandidate>,
+    pub timed_out: bool,
+    pub truncated: bool,
+}
+
+/// Raízes padrão no Windows para descoberta de saves:
+/// `%APPDATA%`, `%LOCALAPPDATA%` (incluindo `LocalLow`), `Documents`/`Documentos` e `Saved Games`.
+pub fn default_save_discovery_roots() -> Vec<PathBuf> {
+    let mut raw = Vec::new();
+    if let Ok(p) = std::env::var("APPDATA") {
+        if !p.trim().is_empty() {
+            raw.push(PathBuf::from(p));
+        }
+    }
+    if let Ok(p) = std::env::var("LOCALAPPDATA") {
+        if !p.trim().is_empty() {
+            let local = PathBuf::from(p);
+            if let Some(parent) = local.parent() {
+                raw.push(parent.join("LocalLow"));
+            }
+            raw.push(local);
+        }
+    }
+    if let Ok(p) = std::env::var("USERPROFILE") {
+        if !p.trim().is_empty() {
+            let home = PathBuf::from(p);
+            raw.push(home.join("AppData").join("LocalLow"));
+            raw.push(home.join("Documents"));
+            raw.push(home.join("Documentos"));
+            raw.push(home.join("Saved Games"));
+        }
+    }
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for p in raw {
+        if !p.is_dir() {
+            continue;
+        }
+        let key = p.to_string_lossy().to_lowercase();
+        if seen.insert(key) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Agrupa o caminho relativo do arquivo modificado pela pasta de nível 2 ou 3 (ou nível 1 se não houver subpasta).
+fn group_dir_for_file(root: &Path, file_path: &Path) -> Option<PathBuf> {
+    let rel = file_path.strip_prefix(root).ok()?;
+    let comps: Vec<_> = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    // Precisa ter pelo menos 1 pasta + arquivo (len >= 2). Arquivo direto na raiz é ignorado.
+    if comps.len() < 2 {
+        return None;
+    }
+    let dir_depth = comps.len() - 1;
+    let take_levels = dir_depth.min(3);
+    let mut out = root.to_path_buf();
+    for comp in comps.into_iter().take(take_levels) {
+        out.push(comp);
+    }
+    Some(out)
+}
+
+/// Percorre as raízes informadas (só metadados) procurando arquivos com `mtime >= session_start`,
+/// ignorando pastas de ruído, agrupando por pasta de nível 2 ou 3, com limite de resultados e tempo.
+pub fn discover_save_candidates_in_roots(
+    roots: &[PathBuf],
+    session_start: SystemTime,
+    max_groups: usize,
+    timeout: Duration,
+) -> DiscoveryResult {
+    discover_save_candidates_with_hook(roots, session_start, max_groups, timeout, &mut || {})
+}
+
+fn discover_save_candidates_with_hook<F>(
+    roots: &[PathBuf],
+    session_start: SystemTime,
+    max_groups: usize,
+    timeout: Duration,
+    on_step: &mut F,
+) -> DiscoveryResult
+where
+    F: FnMut(),
+{
+    let started = Instant::now();
+    let mut groups: HashMap<PathBuf, (u64, u64)> = HashMap::new();
+    let mut timed_out = false;
+    let mut truncated = false;
+
+    'outer: for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        let mut stack = vec![root.clone()];
+        while let Some(dir) = stack.pop() {
+            on_step();
+            if started.elapsed() >= timeout {
+                timed_out = true;
+                break 'outer;
+            }
+            let entries = match fs::read_dir(&dir) {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            for entry in entries.flatten() {
+                if started.elapsed() >= timeout {
+                    timed_out = true;
+                    break 'outer;
+                }
+                let path = entry.path();
+                let meta = match fs::symlink_metadata(&path) {
+                    Ok(m) => m,
+                    Err(_) => continue,
+                };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                if meta.is_dir() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if is_noise_dir_name(&name) {
+                        continue;
+                    }
+                    stack.push(path);
+                } else if meta.is_file() {
+                    let Ok(mtime) = meta.modified() else {
+                        continue;
+                    };
+                    if mtime < session_start {
+                        continue;
+                    }
+                    let Some(group_dir) = group_dir_for_file(root, &path) else {
+                        continue;
+                    };
+                    if !groups.contains_key(&group_dir) && groups.len() >= max_groups {
+                        truncated = true;
+                        break 'outer;
+                    }
+                    let entry = groups.entry(group_dir).or_insert((0, 0));
+                    entry.0 = entry.0.saturating_add(meta.len());
+                    entry.1 += 1;
+                }
+            }
+        }
+    }
+
+    let mut candidates: Vec<SaveCandidate> = groups
+        .into_iter()
+        .map(|(p, (size_bytes, file_count))| SaveCandidate {
+            path: p.to_string_lossy().into_owned(),
+            size_bytes,
+            file_count,
+        })
+        .collect();
+    candidates.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes).then_with(|| a.path.cmp(&b.path)));
+
+    DiscoveryResult {
+        candidates,
+        timed_out,
+        truncated,
+    }
+}
+
+/// Executa a descoberta de saves nas pastas padrão do usuário (máx. 200 grupos, máx. 60 s).
+pub fn discover_save_candidates(session_start: SystemTime) -> DiscoveryResult {
+    discover_save_candidates_in_roots(
+        &default_save_discovery_roots(),
+        session_start,
+        SAVE_DISCOVERY_MAX_GROUPS,
+        SAVE_DISCOVERY_TIMEOUT,
+    )
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -462,6 +720,141 @@ mod tests {
         assert!(validate_user_save_path(Path::new("C:\\lib"), lib, cache).is_err());
         assert!(validate_user_save_path(Path::new("C:\\cache"), lib, cache).is_err());
         assert!(validate_user_save_path(Path::new("C:\\Users\\X\\Saves"), lib, cache).is_ok());
+    }
+
+    #[test]
+    fn add_and_remove_user_save_path_validates_and_updates() {
+        use crate::index::{Game, INDEX_VERSION};
+        let mut idx = Index {
+            version: INDEX_VERSION,
+            library_root: "C:\\lib".to_string(),
+            scanned_at: 0,
+            games: vec![Game {
+                id: "jogo".to_string(),
+                folder: "Jogo".to_string(),
+                title: "Jogo".to_string(),
+                size_bytes: 10,
+                file_count: 1,
+                exe_candidates: Vec::new(),
+                exe_auto: None,
+                exe_override: None,
+                save_paths: Vec::new(),
+                cover: None,
+                playtime_secs: 0,
+                max_mtime: None,
+                skip_save_discovery: false,
+            }],
+        };
+        assert!(add_user_save_path(
+            &mut idx,
+            "jogo",
+            Path::new("C:\\"),
+            Path::new("C:\\lib"),
+            Path::new("C:\\cache")
+        )
+        .is_err());
+
+        let added = add_user_save_path(
+            &mut idx,
+            "jogo",
+            Path::new("C:\\Users\\X\\Saves"),
+            Path::new("C:\\lib"),
+            Path::new("C:\\cache"),
+        )
+        .unwrap();
+        assert_eq!(added, "C:\\Users\\X\\Saves");
+        assert_eq!(idx.games[0].save_paths.len(), 1);
+        assert!(remove_user_save_path(&mut idx, "jogo", &added).unwrap());
+        assert!(idx.games[0].save_paths.is_empty());
+    }
+
+    #[test]
+    fn discovery_ignores_noise_dirs() {
+        let base = temp_dir("disc_noise");
+        let appdata = base.join("AppData").join("Roaming");
+        let start = SystemTime::now() - Duration::from_secs(5);
+
+        write(&appdata, "Temp/a/b.tmp", b"noise");
+        write(&appdata, "Cache/x/y.bin", b"noise");
+        write(&appdata, "GPUCache/a/b.bin", b"noise");
+        write(&appdata, "Code Cache/a/b.bin", b"noise");
+        write(&appdata, "Crashpad/a/b.dmp", b"noise");
+        write(&appdata, "Logs/a/b.log", b"noise");
+        write(&appdata, "D3DSCache/a/b.bin", b"noise");
+        write(&appdata, "NVIDIA/a/b.bin", b"noise");
+        write(&appdata, "Microsoft/a/b.bin", b"noise");
+        write(&appdata, "Packages/a/b.bin", b"noise");
+        write(&appdata, "Programs/a/b.bin", b"noise");
+        write(&appdata, "Studio/RealGame/save.dat", b"12345");
+
+        let res = discover_save_candidates_in_roots(
+            &[appdata.clone()],
+            start,
+            SAVE_DISCOVERY_MAX_GROUPS,
+            SAVE_DISCOVERY_TIMEOUT,
+        );
+        assert_eq!(res.candidates.len(), 1);
+        assert_eq!(
+            res.candidates[0].path,
+            appdata.join("Studio").join("RealGame").to_string_lossy()
+        );
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn discovery_groups_by_level_2_or_3() {
+        let base = temp_dir("disc_group");
+        let appdata = base.join("AppData").join("Local");
+        let start = SystemTime::now() - Duration::from_secs(5);
+
+        // Nível 2: Studio/GameA
+        write(&appdata, "Studio/GameA/slot1.sav", b"1234");
+        write(&appdata, "Studio/GameA/slot2.sav", b"5678");
+        // Nível 3 (com subpasta de nível 4 agrupada no nível 3): Pub/GameB/Saves/Profile1/data.bin
+        write(&appdata, "Pub/GameB/Saves/Profile1/data.bin", b"abcdef");
+
+        let res = discover_save_candidates_in_roots(
+            &[appdata.clone()],
+            start,
+            SAVE_DISCOVERY_MAX_GROUPS,
+            SAVE_DISCOVERY_TIMEOUT,
+        );
+        assert_eq!(res.candidates.len(), 2);
+        let paths: Vec<&str> = res.candidates.iter().map(|c| c.path.as_str()).collect();
+        let g2 = appdata.join("Studio").join("GameA").to_string_lossy().into_owned();
+        let g3 = appdata
+            .join("Pub")
+            .join("GameB")
+            .join("Saves")
+            .to_string_lossy()
+            .into_owned();
+        assert!(paths.contains(&g2.as_str()));
+        assert!(paths.contains(&g3.as_str()));
+
+        let c2 = res.candidates.iter().find(|c| c.path == g2).unwrap();
+        assert_eq!(c2.size_bytes, 8);
+        assert_eq!(c2.file_count, 2);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn discovery_respects_timeout() {
+        let base = temp_dir("disc_timeout");
+        let appdata = base.join("AppData").join("Roaming");
+        let start = SystemTime::now() - Duration::from_secs(5);
+        write(&appdata, "Studio/GameA/slot1.sav", b"1234");
+
+        let res = discover_save_candidates_with_hook(
+            &[appdata],
+            start,
+            SAVE_DISCOVERY_MAX_GROUPS,
+            Duration::from_millis(10),
+            &mut || {
+                std::thread::sleep(Duration::from_millis(25));
+            },
+        );
+        assert!(res.timed_out);
+        fs::remove_dir_all(&base).unwrap();
     }
 }
 
