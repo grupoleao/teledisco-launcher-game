@@ -4,12 +4,16 @@ const BYTES_PER_GB = 1024 * 1024 * 1024;
 let allGames = [];
 let activeFilter = "all";
 let isPlaying = false;
+let runningGameId = null;
+let activePlayGameId = null;
 let isScanning = false;
 let firstConfigPrompted = false;
 let lastBytesDone = 0;
 let lastBytesTime = 0;
 let lastProgressPayload = null;
 let stallTimerId = null;
+const saveSyncByGame = new Map();
+const saveDoneTimers = new Map();
 
 function formatGb(bytes) {
   return `${(bytes / BYTES_PER_GB).toFixed(2)} GB`;
@@ -85,10 +89,29 @@ function renderCacheSummary(summary) {
 
 function setPlayButtonsDisabled(disabled) {
   isPlaying = disabled;
-  for (const btn of document.querySelectorAll(".btn-play")) {
-    btn.disabled = disabled || btn.dataset.hasExe !== "1";
+  for (const btn of document.querySelectorAll("#games-grid .btn-play")) {
+    const gid = btn.dataset.gameId;
+    const game = allGames.find((g) => g.id === gid);
+    const waitingUpload = game && game.cache_status !== "ready" && !game.is_stable;
+    const isThisRunning = runningGameId && gid === runningGameId;
+    const otherRunning = Boolean(runningGameId && gid !== runningGameId);
+
+    btn.disabled = disabled || waitingUpload || otherRunning || btn.dataset.hasExe !== "1";
+    if (isThisRunning) {
+      btn.textContent = "Em execução";
+      btn.title = "";
+    } else if (otherRunning) {
+      btn.textContent = "Jogar";
+      btn.title = "Feche o jogo em execução";
+    } else if (waitingUpload) {
+      btn.textContent = "Aguardando upload";
+      btn.title = "";
+    } else {
+      btn.textContent = "Jogar";
+      btn.title = "";
+    }
   }
-  for (const btn of document.querySelectorAll(".btn-remove")) {
+  for (const btn of document.querySelectorAll("#games-grid .btn-remove")) {
     btn.disabled = disabled;
   }
 }
@@ -171,17 +194,7 @@ async function startPlay(game) {
     return;
   }
 
-  if (game.recent_upload) {
-    const askConfirm = window.__TAURI__?.dialog?.confirm;
-    const msg = `Arquivos de "${game.title}" foram alterados há poucos minutos (pode haver upload em andamento). Deseja jogar mesmo assim?`;
-    const ok = askConfirm
-      ? await askConfirm(msg, { title: "Upload recente", kind: "warning" })
-      : window.confirm(msg);
-    if (!ok) {
-      return;
-    }
-  }
-
+  activePlayGameId = game.id;
   setPlayButtonsDisabled(true);
   lastBytesDone = -1;
   lastBytesTime = Date.now();
@@ -207,6 +220,7 @@ async function startPlay(game) {
       clearInterval(stallTimerId);
       stallTimerId = null;
     }
+    activePlayGameId = null;
     setPlayBar("error", String(err));
     setPlayButtonsDisabled(false);
   }
@@ -275,6 +289,182 @@ function matchesFilter(game, filter, query) {
   return true;
 }
 
+function buildCardElement(game) {
+  const card = document.createElement("article");
+  card.className = "card";
+  card.dataset.gameId = game.id;
+
+  const info = document.createElement("div");
+
+  const top = document.createElement("div");
+  top.className = "card-top";
+
+  const title = document.createElement("h2");
+  title.className = "card-title";
+  title.textContent = game.title;
+
+  const pills = document.createElement("div");
+  pills.className = "card-pills";
+
+  const isThisRunning = runningGameId === game.id || game.is_running;
+  const waitingUpload = game.cache_status !== "ready" && !game.is_stable;
+  const syncState = saveSyncByGame.get(game.id);
+
+  if (isThisRunning) {
+    const runPill = document.createElement("span");
+    runPill.className = "status-pill running";
+    const dot = document.createElement("span");
+    dot.className = "blink-dot green";
+    const txt = document.createElement("span");
+    txt.textContent = "Em execução";
+    runPill.appendChild(dot);
+    runPill.appendChild(txt);
+    pills.appendChild(runPill);
+  } else {
+    const pillInfo = statusPillInfo(game.cache_status);
+    const pill = document.createElement("span");
+    pill.className = `status-pill ${pillInfo.cls}`;
+    pill.textContent = pillInfo.label;
+    pills.appendChild(pill);
+  }
+
+  if (!isThisRunning && waitingUpload) {
+    const uploadPill = document.createElement("span");
+    uploadPill.className = "status-pill cloud-uploading";
+    const dot = document.createElement("span");
+    dot.className = "blink-dot";
+    const txt = document.createElement("span");
+    txt.textContent = "Enviando para a nuvem...";
+    uploadPill.appendChild(dot);
+    uploadPill.appendChild(txt);
+    pills.appendChild(uploadPill);
+  }
+
+  if (syncState?.phase === "done") {
+    const donePill = document.createElement("span");
+    donePill.className = "status-pill saves-done";
+    donePill.textContent = "Saves enviados";
+    pills.appendChild(donePill);
+  }
+
+  top.appendChild(title);
+  top.appendChild(pills);
+
+  const meta = document.createElement("div");
+  meta.className = "card-meta";
+
+  const size = document.createElement("span");
+  size.textContent = `Tamanho: ${formatGb(game.size_bytes)}`;
+
+  const playtime = document.createElement("span");
+  playtime.textContent = `Tempo jogado: ${formatPlaytime(game.playtime_secs)}`;
+
+  const exe = document.createElement("span");
+  if (game.exe) {
+    exe.className = "card-exe";
+    exe.textContent = game.exe;
+  } else {
+    exe.className = "card-exe missing";
+    exe.textContent = "sem executável";
+  }
+
+  meta.appendChild(size);
+  meta.appendChild(playtime);
+  meta.appendChild(exe);
+  info.appendChild(top);
+  info.appendChild(meta);
+
+  if (syncState?.phase === "syncing") {
+    const syncBox = document.createElement("div");
+    syncBox.className = "card-save-sync";
+
+    const header = document.createElement("div");
+    header.className = "card-save-sync-header";
+
+    const label = document.createElement("span");
+    label.className = "card-save-sync-label";
+    const dot = document.createElement("span");
+    dot.className = "blink-dot";
+    const txt = document.createElement("span");
+    txt.textContent = "Enviando saves...";
+    label.appendChild(dot);
+    label.appendChild(txt);
+
+    const filesDone = Number(syncState.filesDone || 0);
+    const filesTotal = Number(syncState.filesTotal || 0);
+    const countSpan = document.createElement("span");
+    countSpan.textContent = `arquivos ${filesDone} de ${filesTotal}`;
+
+    header.appendChild(label);
+    header.appendChild(countSpan);
+
+    const track = document.createElement("div");
+    track.className = "card-save-track";
+    const fill = document.createElement("div");
+    fill.className = "card-save-fill";
+    const pct = filesTotal > 0 ? Math.min(100, (filesDone / filesTotal) * 100) : 45;
+    fill.style.width = `${pct.toFixed(0)}%`;
+    track.appendChild(fill);
+
+    syncBox.appendChild(header);
+    syncBox.appendChild(track);
+    info.appendChild(syncBox);
+  }
+
+  const actions = document.createElement("div");
+  actions.className = "card-actions";
+
+  const playBtn = document.createElement("button");
+  playBtn.type = "button";
+  playBtn.className = "btn-play";
+  playBtn.dataset.gameId = game.id;
+  playBtn.dataset.hasExe = game.exe ? "1" : "0";
+
+  const otherRunning = Boolean(runningGameId && runningGameId !== game.id);
+  if (isThisRunning) {
+    playBtn.textContent = "Em execução";
+    playBtn.disabled = true;
+  } else if (otherRunning) {
+    playBtn.textContent = "Jogar";
+    playBtn.disabled = true;
+    playBtn.title = "Feche o jogo em execução";
+  } else if (waitingUpload) {
+    playBtn.textContent = "Aguardando upload";
+    playBtn.disabled = true;
+  } else {
+    playBtn.textContent = "Jogar";
+    playBtn.disabled = isPlaying || !game.exe;
+  }
+  playBtn.addEventListener("click", () => startPlay(game));
+  actions.appendChild(playBtn);
+
+  if (game.cache_status !== "cloud") {
+    const removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.className = "btn-remove";
+    removeBtn.textContent = "Remover do SSD";
+    removeBtn.disabled = isPlaying || isThisRunning;
+    removeBtn.addEventListener("click", () => removeFromCache(game));
+    actions.appendChild(removeBtn);
+  }
+
+  card.appendChild(info);
+  card.appendChild(actions);
+  return card;
+}
+
+function updateGameCard(gameId) {
+  const game = allGames.find((g) => g.id === gameId);
+  const grid = document.getElementById("games-grid");
+  if (!game || !grid) {
+    return;
+  }
+  const existing = grid.querySelector(`.card[data-game-id="${CSS.escape(gameId)}"]`);
+  if (existing) {
+    existing.replaceWith(buildCardElement(game));
+  }
+}
+
 function renderGames() {
   const grid = document.getElementById("games-grid");
   const filterText = document.getElementById("search-input").value;
@@ -290,86 +480,7 @@ function renderGames() {
   }
 
   for (const game of filtered) {
-    const card = document.createElement("article");
-    card.className = "card";
-
-    const info = document.createElement("div");
-
-    const top = document.createElement("div");
-    top.className = "card-top";
-
-    const title = document.createElement("h2");
-    title.className = "card-title";
-    title.textContent = game.title;
-
-    const pills = document.createElement("div");
-    pills.className = "card-pills";
-
-    const pillInfo = statusPillInfo(game.cache_status);
-    const pill = document.createElement("span");
-    pill.className = `status-pill ${pillInfo.cls}`;
-    pill.textContent = pillInfo.label;
-    pills.appendChild(pill);
-
-    if (game.recent_upload) {
-      const warnPill = document.createElement("span");
-      warnPill.className = "status-pill warn";
-      warnPill.textContent = "Upload recente";
-      pills.appendChild(warnPill);
-    }
-
-    top.appendChild(title);
-    top.appendChild(pills);
-
-    const meta = document.createElement("div");
-    meta.className = "card-meta";
-
-    const size = document.createElement("span");
-    size.textContent = `Tamanho: ${formatGb(game.size_bytes)}`;
-
-    const playtime = document.createElement("span");
-    playtime.textContent = `Tempo jogado: ${formatPlaytime(game.playtime_secs)}`;
-
-    const exe = document.createElement("span");
-    if (game.exe) {
-      exe.className = "card-exe";
-      exe.textContent = game.exe;
-    } else {
-      exe.className = "card-exe missing";
-      exe.textContent = "sem executável";
-    }
-
-    meta.appendChild(size);
-    meta.appendChild(playtime);
-    meta.appendChild(exe);
-    info.appendChild(top);
-    info.appendChild(meta);
-
-    const actions = document.createElement("div");
-    actions.className = "card-actions";
-
-    const playBtn = document.createElement("button");
-    playBtn.type = "button";
-    playBtn.className = "btn-play";
-    playBtn.textContent = "Jogar";
-    playBtn.dataset.hasExe = game.exe ? "1" : "0";
-    playBtn.disabled = isPlaying || !game.exe;
-    playBtn.addEventListener("click", () => startPlay(game));
-    actions.appendChild(playBtn);
-
-    if (game.cache_status !== "cloud") {
-      const removeBtn = document.createElement("button");
-      removeBtn.type = "button";
-      removeBtn.className = "btn-remove";
-      removeBtn.textContent = "Remover do SSD";
-      removeBtn.disabled = isPlaying;
-      removeBtn.addEventListener("click", () => removeFromCache(game));
-      actions.appendChild(removeBtn);
-    }
-
-    card.appendChild(info);
-    card.appendChild(actions);
-    grid.appendChild(card);
+    grid.appendChild(buildCardElement(game));
   }
 }
 
@@ -383,6 +494,10 @@ async function loadGames(preserveBanner = false) {
   try {
     const res = await invoke("list_games");
     allGames = Array.isArray(res.games) ? res.games : [];
+    runningGameId = res.running_game_id || null;
+    if (runningGameId) {
+      isPlaying = true;
+    }
     renderCacheSummary(res.cache_summary);
 
     if (!preserveBanner) {
@@ -400,6 +515,33 @@ async function loadGames(preserveBanner = false) {
     updateCount(0, 0);
     showBanner(`Erro ao carregar biblioteca: ${err}`, true);
   }
+}
+
+async function recoverOnStartup() {
+  const invoke = window.__TAURI__?.core?.invoke;
+  if (!invoke) {
+    return false;
+  }
+  try {
+    const rep = await invoke("recover_on_startup");
+    const lines = [];
+    if (Array.isArray(rep?.synced_games)) {
+      for (const [, title] of rep.synced_games) {
+        lines.push(`Saves de ${title} enviados para a nuvem`);
+      }
+    }
+    if (Array.isArray(rep?.errors) && rep.errors.length > 0) {
+      lines.push(`Erros na recuperação: ${rep.errors.join(" | ")}`);
+    }
+    if (lines.length > 0) {
+      showBanner(lines.join("\n"), Boolean(rep?.errors?.length));
+      return true;
+    }
+  } catch (err) {
+    showBanner(`Erro na recuperação ao iniciar: ${err}`, true);
+    return true;
+  }
+  return false;
 }
 
 function syncPolicyValueVisibility() {
@@ -480,7 +622,9 @@ async function saveSettings(event) {
   }
 
   const errBox = document.getElementById("settings-error");
+  const saveBtn = document.getElementById("save-settings-btn");
   errBox.classList.add("hidden");
+  errBox.textContent = "";
 
   const payload = {
     library_root: document.getElementById("cfg-library-root").value,
@@ -490,6 +634,8 @@ async function saveSettings(event) {
     policy_value: Number(document.getElementById("cfg-policy-value").value) || 0,
   };
 
+  saveBtn.disabled = true;
+  saveBtn.textContent = "Salvando...";
   try {
     const effectiveCache = await invoke("save_config_cmd", { cfg: payload });
     if (effectiveCache) {
@@ -505,6 +651,9 @@ async function saveSettings(event) {
   } catch (err) {
     errBox.textContent = String(err);
     errBox.classList.remove("hidden");
+  } finally {
+    saveBtn.disabled = false;
+    saveBtn.textContent = "Salvar";
   }
 }
 
@@ -551,29 +700,113 @@ function setupEvents() {
     }
   });
 
+  listen("stability-updated", (event) => {
+    const updates = Array.isArray(event?.payload) ? event.payload : [];
+    for (const u of updates) {
+      const game = allGames.find((g) => g.id === u.id);
+      if (game) {
+        game.is_stable = Boolean(u.is_stable);
+        if (typeof u.size_bytes === "number") {
+          game.size_bytes = u.size_bytes;
+        }
+        updateGameCard(u.id);
+      }
+    }
+  });
+
   listen("play-status", (event) => {
     const payload = event?.payload;
     if (!payload) {
       return;
     }
+    const gid = payload.game_id || activePlayGameId;
     setPlayBar(payload.phase, payload.message);
-    if (payload.phase === "running" || payload.phase === "finished" || payload.phase === "error") {
+
+    if (payload.phase === "running" || payload.phase === "syncing_saves" || payload.phase === "finished" || payload.phase === "error") {
       if (stallTimerId) {
         clearInterval(stallTimerId);
         stallTimerId = null;
       }
       lastProgressPayload = null;
     }
-    if (payload.phase === "finished") {
+
+    if (payload.phase === "running") {
+      runningGameId = gid || null;
+      if (gid) {
+        const g = allGames.find((item) => item.id === gid);
+        if (g) {
+          g.is_running = true;
+        }
+        updateGameCard(gid);
+      }
+      setPlayButtonsDisabled(true);
+    } else if (payload.phase === "syncing_saves") {
+      if (gid) {
+        saveSyncByGame.set(gid, {
+          phase: "syncing",
+          filesDone: payload.files_done ?? 0,
+          filesTotal: payload.files_total ?? 0,
+        });
+        updateGameCard(gid);
+      }
+    } else if (payload.phase === "finished") {
+      const prevRunning = runningGameId || gid;
+      runningGameId = null;
+      activePlayGameId = null;
+      if (payload.cache_summary) {
+        renderCacheSummary(payload.cache_summary);
+      }
+      if (gid) {
+        const game = allGames.find((item) => item.id === gid);
+        if (game) {
+          game.is_running = false;
+          if (typeof payload.playtime_secs === "number") {
+            game.playtime_secs = payload.playtime_secs;
+          }
+          if (payload.cache_status) {
+            game.cache_status = payload.cache_status;
+          }
+        }
+        if (payload.saves_synced) {
+          saveSyncByGame.set(gid, { phase: "done" });
+          const oldTimer = saveDoneTimers.get(gid);
+          if (oldTimer) {
+            clearTimeout(oldTimer);
+          }
+          const timerId = setTimeout(() => {
+            saveSyncByGame.delete(gid);
+            saveDoneTimers.delete(gid);
+            updateGameCard(gid);
+          }, 3000);
+          saveDoneTimers.set(gid, timerId);
+        } else {
+          saveSyncByGame.delete(gid);
+        }
+        updateGameCard(gid);
+      } else if (prevRunning) {
+        updateGameCard(prevRunning);
+      }
       setPlayButtonsDisabled(false);
-      loadGames();
     } else if (payload.phase === "error") {
+      const prevRunning = runningGameId || gid;
+      runningGameId = null;
+      activePlayGameId = null;
+      if (gid) {
+        const game = allGames.find((item) => item.id === gid);
+        if (game) {
+          game.is_running = false;
+        }
+        saveSyncByGame.delete(gid);
+        updateGameCard(gid);
+      } else if (prevRunning) {
+        updateGameCard(prevRunning);
+      }
       setPlayButtonsDisabled(false);
     }
   });
 }
 
-document.addEventListener("DOMContentLoaded", () => {
+document.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("search-input").addEventListener("input", () => {
     showBanner("");
     renderGames();
@@ -601,5 +834,6 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("cancel-play-btn").addEventListener("click", cancelPlay);
 
   setupEvents();
-  loadGames();
+  const showedRecoveryBanner = await recoverOnStartup();
+  await loadGames(showedRecoveryBanner);
 });
