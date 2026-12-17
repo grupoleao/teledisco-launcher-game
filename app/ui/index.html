@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CloudStage</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-row">
+      <div class="brand">
+        <h1>CloudStage</h1>
+        <span id="game-count" class="badge">0 jogos</span>
+      </div>
+      <div class="topbar-actions">
+        <button id="scan-btn" class="btn-secondary" type="button">Atualizar Biblioteca</button>
+        <button id="settings-btn" class="btn-secondary" type="button">Configurações</button>
+      </div>
+    </div>
+    <div class="toolbar">
+      <div class="filter-group" role="group" aria-label="Filtrar por local">
+        <button class="filter-btn active" data-filter="all" type="button">Todos</button>
+        <button class="filter-btn" data-filter="ssd" type="button">No SSD</button>
+        <button class="filter-btn" data-filter="cloud" type="button">Na Nuvem</button>
+      </div>
+      <div id="cache-summary" class="cache-summary"></div>
+      <div class="search-box">
+        <input
+          id="search-input"
+          type="search"
+          placeholder="Buscar jogo por nome..."
+          autocomplete="off"
+        />
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="status-banner" class="banner hidden"></div>
+    <section id="games-grid" class="grid" aria-live="polite"></section>
+  </main>
+
+  <div id="settings-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+    <div class="modal">
+      <div class="modal-header">
+        <h2 id="settings-title">Configurações</h2>
+        <button id="close-settings-btn" class="btn-icon" type="button" aria-label="Fechar">✕</button>
+      </div>
+      <form id="settings-form" class="modal-body">
+        <label class="field">
+          <span>Pasta da biblioteca (nuvem)</span>
+          <div class="path-row">
+            <input id="cfg-library-root" type="text" placeholder="Ex: T:\Jogos" required />
+            <button id="pick-library-btn" class="btn-secondary" type="button">Escolher pasta</button>
+          </div>
+        </label>
+
+        <label class="field">
+          <span>Pasta do cache (SSD local)</span>
+          <div class="path-row">
+            <input id="cfg-cache-root" type="text" placeholder="Ex: C:\CloudStageCache" required />
+            <button id="pick-cache-btn" class="btn-secondary" type="button">Escolher pasta</button>
+          </div>
+        </label>
+
+        <div class="field-row">
+          <label class="field">
+            <span>Threads (1 a 16)</span>
+            <input id="cfg-threads" type="number" min="1" max="16" value="8" required />
+          </label>
+
+          <label class="field">
+            <span>Política de cache</span>
+            <select id="cfg-policy-mode">
+              <option value="limit_gb">Teto em GB</option>
+              <option value="keep_last">Manter só os últimos N</option>
+              <option value="none">Sem cache</option>
+            </select>
+          </label>
+
+          <label id="cfg-policy-value-field" class="field">
+            <span id="cfg-policy-value-label">Limite (GB)</span>
+            <input id="cfg-policy-value" type="number" min="1" value="80" />
+          </label>
+        </div>
+
+        <div id="settings-error" class="form-error hidden"></div>
+
+        <div class="modal-footer">
+          <button id="cancel-settings-btn" class="btn-secondary" type="button">Cancelar</button>
+          <button id="save-settings-btn" class="btn-play" type="submit">Salvar</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <footer id="play-bar" class="play-bar hidden" aria-live="polite">
+    <div class="play-bar-info">
+      <div class="play-bar-header">
+        <span id="play-status-text" class="play-status-text"></span>
+        <span id="play-file-text" class="play-file-text"></span>
+      </div>
+      <div id="progress-wrapper" class="progress-wrapper hidden">
+        <div class="progress-track">
+          <div id="progress-fill" class="progress-fill"></div>
+        </div>
+        <div id="progress-details" class="progress-details"></div>
+      </div>
+    </div>
+    <button id="cancel-play-btn" class="btn-cancel hidden" type="button">Cancelar</button>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

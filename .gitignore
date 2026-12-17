@@ -1,0 +1,9 @@
+*.zip
+*.rar
+target/
+dist/
+node_modules/
+config.json
+library_index.json
+cache_state.json
+*.cstage.part
