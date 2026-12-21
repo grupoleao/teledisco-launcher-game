@@ -351,7 +351,8 @@ fn plan_limit_gb(
     }
     Ok(evict)
 }
-fn dir_size(dir: &Path) -> u64 {
+/// Soma o tamanho real de todos os arquivos sob `dir` (inclui temporários `.cstage.part`).
+pub fn dir_size(dir: &Path) -> u64 {
     let mut total = 0u64;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
@@ -1003,7 +1004,6 @@ mod tests {
                     cover: None,
                     playtime_secs: 0,
                     max_mtime: None,
-                    skip_save_discovery: false,
                 })
                 .collect(),
         }
@@ -1512,12 +1512,17 @@ mod tests {
         assert!(cache.join("SmallGame").exists(), "não deve apagar nada ao falhar por teto");
         fs::remove_dir_all(&base).unwrap();
     }
+
+    #[test]
+    fn dir_size_sums_all_files_including_part() {
+        let base = temp_dir("dirsize");
+        write_file(&base, "GameA/data.bin", &vec![0u8; 1000]);
+        write_file(&base, "GameA/sub/x.txt", b"hello");
+        write_file(&base, "GameA/big.bin.cstage.part", &vec![0u8; 400]);
+        write_file(&base, "GameB/other.bin", &vec![0u8; 200]);
+        assert_eq!(dir_size(&base), 1000 + 5 + 400 + 200);
+        fs::remove_dir_all(&base).unwrap();
+    }
 }
-
-
-
-
-
-
 
 

@@ -17,6 +17,11 @@ let stallTimerId = null;
 const saveSyncByGame = new Map();
 const saveDoneTimers = new Map();
 const cardTransfers = new Map();
+let lastCacheSummary = null;
+let scanTimerId = null;
+let scanDone = 0;
+let scanTotal = 0;
+let scanStartTime = 0;
 
 function formatGb(bytes) {
   return `${(bytes / BYTES_PER_GB).toFixed(2)} GB`;
@@ -75,6 +80,7 @@ function updateCount(shown, total) {
 }
 
 function renderCacheSummary(summary) {
+  lastCacheSummary = summary || null;
   const el = document.getElementById("cache-summary");
   if (!summary) {
     el.textContent = "Cache SSD: não configurado";
@@ -90,25 +96,41 @@ function renderCacheSummary(summary) {
   el.textContent = `Cache SSD: ${used}${cap}${free}`;
 }
 
+function isLocalCache(status) {
+  return status === "ready" || status === "uploading" || status === "local_only" || status === "new_ssd";
+}
+
+function effectiveStability(game) {
+  if (!game) {
+    return "stable";
+  }
+  if (isLocalCache(game.cache_status)) {
+    return "stable";
+  }
+  return game.stability || "unknown";
+}
+
 function setPlayButtonsDisabled(disabled) {
   isPlaying = disabled;
   for (const btn of document.querySelectorAll("#games-grid .btn-play")) {
     const gid = btn.dataset.gameId;
     const game = allGames.find((g) => g.id === gid);
-    const waitingUpload = game && game.cache_status !== "ready" && !game.is_stable;
+    const eff = effectiveStability(game);
+    const unstable = eff === "unstable";
     const isThisRunning = runningGameId && gid === runningGameId;
     const otherRunning = Boolean(runningGameId && gid !== runningGameId);
 
-    btn.disabled = disabled || waitingUpload || otherRunning || btn.dataset.hasExe !== "1";
+    btn.disabled = disabled || otherRunning || isThisRunning || btn.dataset.hasExe !== "1";
+    btn.classList.toggle("amber", unstable && !isThisRunning && !otherRunning);
     if (isThisRunning) {
       btn.textContent = "Em execução";
       btn.title = "";
     } else if (otherRunning) {
       btn.textContent = "Jogar";
       btn.title = "Feche o jogo em execução";
-    } else if (waitingUpload) {
-      btn.textContent = "Aguardando upload";
-      btn.title = "";
+    } else if (unstable) {
+      btn.textContent = "Jogar mesmo assim";
+      btn.title = "O jogo parece estar mudando na nuvem";
     } else {
       btn.textContent = "Jogar";
       btn.title = "";
@@ -191,10 +213,20 @@ function updateProgressUI(p) {
   renderProgressDetails(p);
 }
 
-async function startPlay(game) {
+async function startPlay(game, confirmUnstable = false) {
   const invoke = window.__TAURI__?.core?.invoke;
   if (!invoke || isPlaying) {
     return;
+  }
+  if (confirmUnstable) {
+    const msg = `O conteúdo de "${game.title}" parece estar mudando na nuvem. Jogar mesmo assim?`;
+    const askConfirm = window.__TAURI__?.dialog?.confirm;
+    const ok = askConfirm
+      ? await askConfirm(msg, { title: "Jogo instável", kind: "warning" })
+      : window.confirm(msg);
+    if (!ok) {
+      return;
+    }
   }
 
   activePlayGameId = game.id;
@@ -322,13 +354,25 @@ async function removeFromCache(game) {
   }
 
   try {
-    await invoke("remove_from_cache", {
+    const res = await invoke("remove_from_cache", {
       id: game.id,
       folder: game.folder || null,
       force: notInCloud,
     });
     showBanner(`"${game.title}" removido do SSD.`);
-    await loadGames();
+    if (res?.cache_summary) {
+      renderCacheSummary(res.cache_summary);
+    }
+    if (res?.gone) {
+      allGames = allGames.filter((g) => g.id !== game.id);
+      renderGames();
+    } else {
+      game.cache_status = res?.cache_status || "cloud";
+      if (res?.stability) {
+        game.stability = res.stability;
+      }
+      updateGameCard(game.id);
+    }
   } catch (err) {
     showBanner(String(err), true);
   }
@@ -384,7 +428,9 @@ function buildCardElement(game) {
   pills.className = "card-pills";
 
   const isThisRunning = runningGameId === game.id || game.is_running;
-  const waitingUpload = game.cache_status !== "ready" && !game.is_stable;
+  const effStability = effectiveStability(game);
+  const isUnstable = effStability === "unstable";
+  const isVerifying = effStability === "unknown" && !isLocalCache(game.cache_status);
   const syncState = saveSyncByGame.get(game.id);
 
   if (isThisRunning) {
@@ -405,16 +451,23 @@ function buildCardElement(game) {
     pills.appendChild(pill);
   }
 
-  if (!isThisRunning && waitingUpload) {
-    const uploadPill = document.createElement("span");
-    uploadPill.className = "status-pill cloud-uploading";
+  if (!isThisRunning && isVerifying) {
+    const verifyingPill = document.createElement("span");
+    verifyingPill.className = "status-pill verifying";
+    verifyingPill.textContent = "Verificando...";
+    pills.appendChild(verifyingPill);
+  }
+
+  if (!isThisRunning && isUnstable) {
+    const unstablePill = document.createElement("span");
+    unstablePill.className = "status-pill unstable";
     const dot = document.createElement("span");
     dot.className = "blink-dot";
     const txt = document.createElement("span");
-    txt.textContent = "Enviando para a nuvem...";
-    uploadPill.appendChild(dot);
-    uploadPill.appendChild(txt);
-    pills.appendChild(uploadPill);
+    txt.textContent = "Alterando...";
+    unstablePill.appendChild(dot);
+    unstablePill.appendChild(txt);
+    pills.appendChild(unstablePill);
   }
 
   if (syncState?.phase === "done") {
@@ -450,63 +503,6 @@ function buildCardElement(game) {
   meta.appendChild(exe);
   info.appendChild(top);
   info.appendChild(meta);
-
-  if (game.cache_status !== "new_ssd" && game.cache_status !== "uploading" && game.cache_status !== "local_only") {
-    const savesBox = document.createElement("div");
-    savesBox.className = "card-saves";
-
-    const savesHeader = document.createElement("div");
-    savesHeader.className = "card-saves-header";
-
-    const autoDirs = Array.isArray(game.auto_save_dirs) ? game.auto_save_dirs : [];
-    const userPaths = Array.isArray(game.user_save_paths) ? game.user_save_paths : [];
-    const allLabels = [...autoDirs, ...userPaths];
-
-    const savesLabel = document.createElement("span");
-    if (allLabels.length === 0) {
-      savesLabel.className = "saves-unconfigured";
-      savesLabel.textContent = "Saves: não configurado";
-    } else {
-      savesLabel.textContent = `Saves: ${allLabels.join(", ")}`;
-    }
-
-    const addSaveBtn = document.createElement("button");
-    addSaveBtn.type = "button";
-    addSaveBtn.className = "btn-xs";
-    addSaveBtn.textContent = "Adicionar pasta";
-    addSaveBtn.addEventListener("click", () => addSavePath(game));
-
-    savesHeader.appendChild(savesLabel);
-    savesHeader.appendChild(addSaveBtn);
-    savesBox.appendChild(savesHeader);
-
-    if (userPaths.length > 0) {
-      const list = document.createElement("div");
-      list.className = "card-saves-list";
-      for (const sp of userPaths) {
-        const row = document.createElement("div");
-        row.className = "save-path-item";
-
-        const pathSpan = document.createElement("span");
-        pathSpan.className = "save-path-text";
-        pathSpan.textContent = sp;
-        pathSpan.title = sp;
-
-        const rmBtn = document.createElement("button");
-        rmBtn.type = "button";
-        rmBtn.className = "btn-xs danger";
-        rmBtn.textContent = "Remover";
-        rmBtn.addEventListener("click", () => removeSavePath(game, sp));
-
-        row.appendChild(pathSpan);
-        row.appendChild(rmBtn);
-        list.appendChild(row);
-      }
-      savesBox.appendChild(list);
-    }
-
-    info.appendChild(savesBox);
-  }
 
   if (syncState?.phase === "syncing") {
     const syncBox = document.createElement("div");
@@ -596,14 +592,16 @@ function buildCardElement(game) {
     playBtn.textContent = "Jogar";
     playBtn.disabled = true;
     playBtn.title = "Feche o jogo em execução";
-  } else if (waitingUpload) {
-    playBtn.textContent = "Aguardando upload";
-    playBtn.disabled = true;
+  } else if (isUnstable) {
+    playBtn.textContent = "Jogar mesmo assim";
+    playBtn.classList.add("amber");
+    playBtn.title = "O jogo parece estar mudando na nuvem";
+    playBtn.disabled = isPlaying || !game.exe;
   } else {
     playBtn.textContent = "Jogar";
     playBtn.disabled = isPlaying || !game.exe;
   }
-  playBtn.addEventListener("click", () => startPlay(game));
+  playBtn.addEventListener("click", () => startPlay(game, isUnstable));
   actions.appendChild(playBtn);
 
   if (cardTransfer) {
@@ -862,6 +860,22 @@ async function saveSettings(event) {
   }
 }
 
+function formatMmSs(totalSecs) {
+  const s = Math.max(0, Math.floor(totalSecs));
+  const mm = String(Math.floor(s / 60)).padStart(2, "0");
+  const ss = String(s % 60).padStart(2, "0");
+  return `${mm}:${ss}`;
+}
+
+function renderScanButton() {
+  const btn = document.getElementById("scan-btn");
+  if (!btn || !isScanning) {
+    return;
+  }
+  const elapsed = (Date.now() - scanStartTime) / 1000;
+  btn.textContent = `Varrendo ${scanDone} de ${scanTotal} jogos (${formatMmSs(elapsed)})`;
+}
+
 async function scanLibrary() {
   const invoke = window.__TAURI__?.core?.invoke;
   if (!invoke || isScanning) {
@@ -871,7 +885,14 @@ async function scanLibrary() {
   const btn = document.getElementById("scan-btn");
   isScanning = true;
   btn.disabled = true;
-  btn.textContent = "Varrendo...";
+  scanDone = 0;
+  scanTotal = 0;
+  scanStartTime = Date.now();
+  if (scanTimerId) {
+    clearInterval(scanTimerId);
+  }
+  scanTimerId = setInterval(renderScanButton, 1000);
+  renderScanButton();
 
   try {
     const res = await invoke("scan_library_cmd");
@@ -888,138 +909,12 @@ async function scanLibrary() {
     showBanner(`Erro ao atualizar biblioteca: ${err}`, true);
   } finally {
     isScanning = false;
+    if (scanTimerId) {
+      clearInterval(scanTimerId);
+      scanTimerId = null;
+    }
     btn.disabled = false;
     btn.textContent = "Atualizar Biblioteca";
-  }
-}
-
-let currentDiscovery = null;
-
-async function addSavePath(game) {
-  const invoke = window.__TAURI__?.core?.invoke;
-  const openDialog = window.__TAURI__?.dialog?.open;
-  if (!invoke || !openDialog) {
-    return;
-  }
-  const selected = await openDialog({ directory: true, multiple: false });
-  if (typeof selected !== "string" || !selected) {
-    return;
-  }
-  try {
-    const res = await invoke("add_game_save_path", { id: game.id, path: selected });
-    game.auto_save_dirs = res.auto_save_dirs || [];
-    game.user_save_paths = res.user_save_paths || [];
-    updateGameCard(game.id);
-  } catch (err) {
-    showBanner(String(err), true);
-  }
-}
-
-async function removeSavePath(game, path) {
-  const invoke = window.__TAURI__?.core?.invoke;
-  if (!invoke) {
-    return;
-  }
-  try {
-    const res = await invoke("remove_game_save_path", { id: game.id, path });
-    game.auto_save_dirs = res.auto_save_dirs || [];
-    game.user_save_paths = res.user_save_paths || [];
-    updateGameCard(game.id);
-  } catch (err) {
-    showBanner(String(err), true);
-  }
-}
-
-function openSaveDiscoveryModal(payload) {
-  currentDiscovery = payload;
-  const modal = document.getElementById("save-discovery-modal");
-  const subtitle = document.getElementById("discovery-subtitle");
-  const list = document.getElementById("discovery-list");
-  const skipBox = document.getElementById("discovery-skip-future");
-  const errBox = document.getElementById("discovery-error");
-
-  subtitle.textContent = `Estes arquivos mudaram durante o jogo "${payload.game_title}". Quer sincronizar algum como save?`;
-  skipBox.checked = false;
-  errBox.classList.add("hidden");
-  errBox.textContent = "";
-  list.innerHTML = "";
-
-  for (const cand of payload.candidates || []) {
-    const label = document.createElement("label");
-    label.className = "discovery-item";
-
-    const left = document.createElement("div");
-    left.className = "discovery-item-left";
-
-    const cb = document.createElement("input");
-    cb.type = "checkbox";
-    cb.value = cand.path;
-
-    const pathSpan = document.createElement("span");
-    pathSpan.className = "discovery-path";
-    pathSpan.textContent = cand.path;
-
-    left.appendChild(cb);
-    left.appendChild(pathSpan);
-
-    const meta = document.createElement("span");
-    meta.className = "discovery-meta";
-    meta.textContent = `${formatMb(cand.size_bytes)} (${cand.file_count} arq.)`;
-
-    label.appendChild(left);
-    label.appendChild(meta);
-    list.appendChild(label);
-  }
-
-  modal.classList.remove("hidden");
-}
-
-async function closeSaveDiscoveryModal(applySkip = true) {
-  const invoke = window.__TAURI__?.core?.invoke;
-  const modal = document.getElementById("save-discovery-modal");
-  const skip = document.getElementById("discovery-skip-future").checked;
-  if (applySkip && skip && invoke && currentDiscovery) {
-    try {
-      await invoke("apply_save_discovery", {
-        id: currentDiscovery.game_id,
-        paths: [],
-        skipFuture: true,
-      });
-    } catch (_) {}
-  }
-  currentDiscovery = null;
-  modal.classList.add("hidden");
-}
-
-async function submitSaveDiscovery() {
-  const invoke = window.__TAURI__?.core?.invoke;
-  if (!invoke || !currentDiscovery) {
-    return;
-  }
-  const errBox = document.getElementById("discovery-error");
-  errBox.classList.add("hidden");
-
-  const checked = Array.from(
-    document.querySelectorAll('#discovery-list input[type="checkbox"]:checked')
-  ).map((el) => el.value);
-  const skipFuture = document.getElementById("discovery-skip-future").checked;
-
-  try {
-    const res = await invoke("apply_save_discovery", {
-      id: currentDiscovery.game_id,
-      paths: checked,
-      skipFuture,
-    });
-    const game = allGames.find((g) => g.id === currentDiscovery.game_id);
-    if (game) {
-      game.auto_save_dirs = res.auto_save_dirs || [];
-      game.user_save_paths = res.user_save_paths || [];
-      updateGameCard(game.id);
-    }
-    await closeSaveDiscoveryModal(false);
-  } catch (err) {
-    errBox.textContent = String(err);
-    errBox.classList.remove("hidden");
   }
 }
 
@@ -1045,6 +940,16 @@ function setupEvents() {
     if (event?.payload) {
       updateProgressUI(event.payload);
     }
+  });
+
+  listen("scan-progress", (event) => {
+    const p = event?.payload;
+    if (!p) {
+      return;
+    }
+    scanDone = Number(p.done || 0);
+    scanTotal = Number(p.total || 0);
+    renderScanButton();
   });
 
   listen("transfer-progress", (event) => {
@@ -1086,9 +991,6 @@ function setupEvents() {
       if (p.cache_status) {
         game.cache_status = p.cache_status;
       }
-      if (p.ok) {
-        game.is_stable = true;
-      }
       updateGameCard(game.id);
     }
     if (p.message) {
@@ -1099,19 +1001,12 @@ function setupEvents() {
     }
   });
 
-  listen("save-discovery-candidates", (event) => {
-    const payload = event?.payload;
-    if (payload && Array.isArray(payload.candidates) && payload.candidates.length > 0) {
-      openSaveDiscoveryModal(payload);
-    }
-  });
-
   listen("stability-updated", (event) => {
     const updates = Array.isArray(event?.payload) ? event.payload : [];
     for (const u of updates) {
       const game = allGames.find((g) => g.id === u.id);
       if (game) {
-        game.is_stable = Boolean(u.is_stable);
+        game.stability = u.stability || "unknown";
         if (typeof u.size_bytes === "number") {
           game.size_bytes = u.size_bytes;
         }
@@ -1119,6 +1014,21 @@ function setupEvents() {
       }
     }
   });
+
+  // Atualiza o espaço livre no disco automaticamente a cada 30 s.
+  setInterval(async () => {
+    const invoke = window.__TAURI__?.core?.invoke;
+    if (!invoke) {
+      return;
+    }
+    try {
+      const free = await invoke("get_free_space");
+      if (lastCacheSummary && typeof free === "number") {
+        lastCacheSummary.free_bytes = free;
+        renderCacheSummary(lastCacheSummary);
+      }
+    } catch (_) {}
+  }, 30000);
 
   listen("play-status", (event) => {
     const payload = event?.payload;
@@ -1238,9 +1148,6 @@ document.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("pick-cache-btn").addEventListener("click", () => pickFolder("cfg-cache-root"));
   document.getElementById("settings-form").addEventListener("submit", saveSettings);
   document.getElementById("cancel-play-btn").addEventListener("click", cancelPlay);
-  document.getElementById("close-discovery-btn").addEventListener("click", () => closeSaveDiscoveryModal(true));
-  document.getElementById("ignore-discovery-btn").addEventListener("click", () => closeSaveDiscoveryModal(true));
-  document.getElementById("save-discovery-btn").addEventListener("click", submitSaveDiscovery);
 
   setupEvents();
   const showedRecoveryBanner = await recoverOnStartup();

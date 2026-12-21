@@ -11,6 +11,9 @@ Atualize este arquivo ao fim de cada passo validado.
 | 3c | Saves e limpeza automática após fechar | Não iniciado |
 | 4 | Interface Tauri v2 (biblioteca, cards, progresso, configurações) | Não iniciado |
 | 5 | Empacotamento: exe portátil e instalador NSIS | Não iniciado |
+| T1 | Cliente Telegram próprio: autenticação, sessão, canais, indexação (`tg/`) | Implementado e testado offline; validação real no Telegram pendente |
+| T2 | Motores de upload/download Telegram + concorrência/configuração (`tg/`) | Implementado e testado offline; validação real pendente |
+| T3 | Ligar motores Telegram ao stage in/out do engine | Não iniciado |
 
 ## Resultado do benchmark (rodado em 2026-12-15, subpasta de 506 MB no T:, destino C:\bench_tmp)
 Comando: `copy_engine.exe bench "T:\DRAGON BALL Sparking! ZERO (2024)\DRAGON BALL Sparking! ZERO" C:\bench_tmp --threads 1,4,8,1`

@@ -25,8 +25,6 @@ pub struct Game {
     pub playtime_secs: u64,
     #[serde(default)]
     pub max_mtime: Option<u64>,
-    #[serde(default)]
-    pub skip_save_discovery: bool,
 }
 
 /// O índice completo da biblioteca, salvo em `library_index.json`.
@@ -180,7 +178,6 @@ mod tests {
                 cover: None,
                 playtime_secs: 0,
                 max_mtime: None,
-                skip_save_discovery: false,
             }],
         }
     }

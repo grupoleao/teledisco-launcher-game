@@ -168,6 +168,17 @@ pub fn scan_library(
     threads: usize,
     previous: Option<&Index>,
 ) -> io::Result<(Index, ScanReport)> {
+    scan_library_with_progress(root, threads, previous, &mut |_, _| {})
+}
+
+/// Igual a `scan_library`, mas chama `on_progress(feitos, total)` a cada jogo varrido
+/// (inclusive `on_progress(0, total)` antes de começar).
+pub fn scan_library_with_progress(
+    root: &Path,
+    threads: usize,
+    previous: Option<&Index>,
+    on_progress: &mut dyn FnMut(usize, usize),
+) -> io::Result<(Index, ScanReport)> {
     let threads = threads.clamp(MIN_SCAN_THREADS, MAX_SCAN_THREADS);
 
     if !root.is_dir() {
@@ -228,7 +239,8 @@ pub fn scan_library(
         })
         .collect();
 
-    let results = scan_games_parallel(root, &folders, threads, &overrides);
+    on_progress(0, folders.len());
+    let results = scan_games_parallel(root, &folders, threads, &overrides, on_progress);
 
     let mut report = ScanReport::default();
     let mut games: Vec<Game> = Vec::new();
@@ -249,14 +261,12 @@ pub fn scan_library(
                     cover: None,
                     playtime_secs: 0,
                     max_mtime: scanned.max_mtime,
-                    skip_save_discovery: false,
                 };
                 if let Some(prev) = prev_map.get(&scanned.folder) {
                     game.exe_override = prev.exe_override.clone();
                     game.save_paths = prev.save_paths.clone();
                     game.cover = prev.cover.clone();
                     game.playtime_secs = prev.playtime_secs;
-                    game.skip_save_discovery = prev.skip_save_discovery;
                     if game.exe_override.is_some() && !scanned.override_found {
                         let old = game.exe_override.take().unwrap_or_default();
                         report.warnings.push(format!(
@@ -315,22 +325,24 @@ fn scan_games_parallel(
     folders: &[String],
     threads: usize,
     overrides: &HashMap<String, String>,
+    on_progress: &mut dyn FnMut(usize, usize),
 ) -> Vec<GameDirResult> {
     let n = threads.min(folders.len());
     if n == 0 {
         return Vec::new();
     }
+    let total = folders.len();
     let queue = Arc::new(Mutex::new(folders.iter().cloned().collect::<VecDeque<_>>()));
-    let results = Arc::new(Mutex::new(Vec::new()));
     let overrides = Arc::new(overrides.clone());
     let root = Arc::new(root.to_path_buf());
+    let (tx, rx) = std::sync::mpsc::channel::<GameDirResult>();
 
     let mut handles = Vec::with_capacity(n);
     for _ in 0..n {
         let queue = Arc::clone(&queue);
-        let results = Arc::clone(&results);
         let overrides = Arc::clone(&overrides);
         let root = Arc::clone(&root);
+        let tx = tx.clone();
         handles.push(std::thread::spawn(move || loop {
             let folder = {
                 let mut q = queue.lock().unwrap();
@@ -345,14 +357,24 @@ fn scan_games_parallel(
                 Ok(scanned) => GameDirResult::Scanned(scanned),
                 Err(message) => GameDirResult::Failed { folder, message },
             };
-            results.lock().unwrap().push(res);
+            if tx.send(res).is_err() {
+                break;
+            }
         }));
+    }
+    drop(tx);
+
+    let mut out = Vec::with_capacity(total);
+    let mut done = 0usize;
+    for res in rx {
+        out.push(res);
+        done += 1;
+        on_progress(done, total);
     }
     for h in handles {
         let _ = h.join();
     }
-    let mut out = results.lock().unwrap();
-    std::mem::take(&mut out)
+    out
 }
 
 fn scan_game(root: &Path, folder: &str, override_lower: Option<&str>) -> Result<ScannedGame, String> {
@@ -725,7 +747,6 @@ pub fn upsert_scanned_game(
         cover: None,
         playtime_secs: 0,
         max_mtime: scanned.max_mtime,
-        skip_save_discovery: false,
     };
     index.games.push(game.clone());
     index.games.sort_by(|a, b| {

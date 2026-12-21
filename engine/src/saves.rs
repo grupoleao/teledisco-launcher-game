@@ -742,7 +742,6 @@ mod tests {
                 cover: None,
                 playtime_secs: 0,
                 max_mtime: None,
-                skip_save_discovery: false,
             }],
         };
         assert!(add_user_save_path(

@@ -1,0 +1,7 @@
+# Alvo padrão desta crate: GNU (linka com MinGW-w64, sem precisar do MSVC/SDK).
+# O linker x86_64-w64-mingw32-gcc vem do WinLibs (C:\winlibs\mingw64\bin).
+[build]
+target = "x86_64-pc-windows-gnu"
+
+[target.x86_64-pc-windows-gnu]
+linker = "x86_64-w64-mingw32-gcc"

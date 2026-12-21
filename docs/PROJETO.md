@@ -14,6 +14,7 @@ A unidade virtual é o **TeleDisco** (app da Xerife Tech que monta o Telegram co
 
 ## Stack
 - Backend: Rust, só biblioteca padrão sempre que der.
+- Telegram próprio (crate `tg/`): Rust + `grammers` (MTProto) + `tokio`, independente do Xerife (ver `docs/TELEGRAM.md`).
 - Interface (passo 4): Tauri v2 com frontend leve em HTML/CSS/TypeScript.
 - Empacotamento (passo 5): executável portátil (config.json ao lado do exe) e instalador NSIS.
 
@@ -26,6 +27,7 @@ A unidade virtual é o **TeleDisco** (app da Xerife Tech que monta o Telegram co
 - **Saves:** muitos jogos salvam em `AppData` ou `Documentos`, não na pasta do jogo. O usuário precisa poder cadastrar caminhos de save por jogo. Procurar só `Saves`/`SaveGame` dentro da pasta do jogo não basta.
 - **Monitoramento de processos:** Job Object, pra pegar bootstrappers que abrem outro exe.
 - Detectar o exe principal ignorando `unins*`, `crashhandler*`/`crashreport*`/`crashreporter*`/`crashpad*`/`crashsender*`, `dxsetup*`, `vcredist*`, `ue4prereq*`, `UnityCrashHandler*`, e permitir trocar manualmente (um exe cujo nome, sem extensão, é igual ao da pasta do jogo nunca é descartado).
+- **Telegram próprio:** o CloudStage terá cliente MTProto próprio (crate `tg/`), com autenticação, sessão, upload, download e indexação próprios, sem depender do Xerife nem da unidade `T:` para as transferências. Biblioteca escolhida: `grammers` + `tokio` (introduz async, fora do "só std" — decisão aprovada). O upload/download atuais via `T:` são preservados. Detalhes em `docs/TELEGRAM.md`.
 
 ## Limitações assumidas
 - Jogos que dependem de instalador, registro do Windows, redistribuíveis ou DRM (Steam, launchers próprios) podem não rodar só por estarem copiados. O foco são jogos portáteis.

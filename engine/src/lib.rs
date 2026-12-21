@@ -39,8 +39,8 @@ pub use saves::{
 };
 pub use scanner::{
     check_stability_with, clean_title, is_ignored_folder_name, make_unique_id,
-    measure_game_folder, scan_library, scan_single_game, upsert_scanned_game, FolderSnapshot,
-    ScanError, ScanReport, SingleGameScan,
+    measure_game_folder, scan_library, scan_library_with_progress, scan_single_game,
+    upsert_scanned_game, FolderSnapshot, ScanError, ScanReport, SingleGameScan,
 };
 
 use std::collections::VecDeque;
