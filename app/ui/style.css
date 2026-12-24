@@ -281,6 +281,53 @@ body {
   color: #9aa4b8;
 }
 
+.status-pill.handed_off {
+  background-color: rgba(224, 164, 75, 0.16);
+  border-color: rgba(224, 164, 75, 0.45);
+  color: #f5c36d;
+}
+
+.handoff-note {
+  margin-top: 8px;
+  font-size: 0.78rem;
+  color: #f3c16f;
+}
+
+.card-game-sync-done {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: #6ee0a6;
+}
+
+.card-save-fill.card-save-indeterminate {
+  opacity: 0.7;
+}
+
+.card-estimate {
+  color: #8ab4ff;
+}
+
+.card-last-copy {
+  color: #9aa4b8;
+}
+
+.history-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background-color: var(--bg);
+}
+
+.history-text {
+  font-size: 0.84rem;
+  color: var(--muted);
+}
+
 .status-pill.unstable {
   display: inline-flex;
   align-items: center;

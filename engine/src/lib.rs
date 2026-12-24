@@ -8,34 +8,50 @@
 
 pub mod cache;
 pub mod config;
+pub mod history;
 pub mod index;
+pub mod manifest;
+pub mod perf_log;
 pub mod runner;
 pub mod saves;
 pub mod scanner;
 
 pub use cache::{
-    apply_after_close, enforce_policy, free_space_bytes, list_orphans,
-    list_unregistered_cache_folders, load_cache_state, plan_eviction, preload_game, remove_game,
-    save_cache_state, stage_in, unix_now, upload_new_game, upload_new_game_with_retry,
-    validate_folder_name, CacheEntry, CacheEntryState, CacheError, CacheState, EnforceReport,
-    RemoveReport, StageReport, UploadReport,
+    apply_after_close, confirm_handoff, enforce_policy, free_space_bytes, game_exceeds_cache_cap,
+    list_orphans, list_unregistered_cache_folders, load_cache_state, plan_eviction, preload_game,
+    remove_game, remove_temporary, save_cache_state, stage_in, unix_now, upload_new_game,
+    upload_new_game_with_retry, validate_folder_name, CacheEntry, CacheEntryState, CacheError,
+    CacheState, EnforceReport, RemoveReport, StageReport, UploadReport,
 };
 pub use config::{
     load_config, normalize_cache_root, save_config, validate_config, CachePolicy, Config,
     ConfigError,
 };
+pub use history::{
+    drive_label, estimate, estimate_text, format_mb_per_s, format_range, format_span, history_path,
+    iso8601_utc, last_copy_text, load_history, median, recent_of_kind, record_copy, save_history,
+    settings_text, summary as history_summary, CopyEstimate, CopyKind, CopyRecord, HistoryEntry,
+    HistorySummary, TransferHistory, ESTIMATE_SAMPLES, ESTIMATE_SPREAD, HISTORY_FILE, HISTORY_LIMIT,
+    MIN_RECORD_BYTES, NO_ESTIMATE_TEXT,
+};
 pub use index::{load_index, save_index, set_exe_override, Game, Index, IndexError};
+pub use manifest::{
+    changed_files, load_manifest, manifest_path, save_manifest, snapshot_folder,
+    sync_game_folder, write_manifest, FolderSyncEvent, FolderSyncOutcome, GameManifest,
+    ManifestEntry, MANIFEST_DIR, MANIFEST_VERSION,
+};
+pub use perf_log::{log_path as perf_log_path, log_phase_ms, PhaseAccum, PhaseTimer, LOG_FILE};
 pub use runner::{
     is_exe_running, play, play_local_only, play_with_events, recover_cache_entries, PlayPhase,
-    PlayReport, RecoveryReport, RunnerError,
+    PlayReport, RecoveryReport, RunnerError, StageCopyStats,
 };
 pub use saves::{
     add_user_save_path, cloud_saves_root, discover_save_candidates,
     discover_save_candidates_in_roots, find_auto_save_dirs, is_noise_dir_name,
     remove_user_save_path, restore_user_saves, sync_all_saves, sync_auto_saves, sync_newer,
-    sync_user_saves, user_save_label, validate_user_save_path, DiscoveryResult, SaveCandidate,
-    SaveError, SyncReport, SAVE_DISCOVERY_MAX_GROUPS, SAVE_DISCOVERY_NOISE_DIRS,
-    SAVE_DISCOVERY_TIMEOUT,
+    sync_newer_selected, sync_user_saves, user_save_label, validate_user_save_path,
+    DiscoveryResult, SaveCandidate, SaveError, SyncReport, SAVE_DISCOVERY_MAX_GROUPS,
+    SAVE_DISCOVERY_NOISE_DIRS, SAVE_DISCOVERY_TIMEOUT,
 };
 pub use scanner::{
     check_stability_with, clean_title, is_ignored_folder_name, make_unique_id,
@@ -129,6 +145,10 @@ pub struct Report {
     pub failed: Vec<FileFailure>,
     pub cancelled: bool,
     pub elapsed: Duration,
+    /// Segundos até o primeiro byte gravado (espera inicial).
+    pub first_byte_secs: f64,
+    /// Segundos de cópia depois do primeiro byte gravado.
+    pub copy_secs: f64,
 }
 
 struct FileJob {
@@ -148,6 +168,8 @@ struct SharedState {
     current_file: Mutex<Option<String>>,
     files_total: u64,
     active_files: Mutex<Vec<Option<String>>>,
+    /// Nanossegundos desde o início da cópia até o primeiro byte gravado (+1; 0 = ainda não).
+    first_byte_nanos: AtomicU64,
 }
 /// Copia recursivamente a árvore em `src` para `dst`.
 ///
@@ -207,6 +229,7 @@ pub fn copy_tree(
         current_file: Mutex::new(None),
         files_total: total_files,
         active_files: Mutex::new(vec![None; n_threads]),
+        first_byte_nanos: AtomicU64::new(0),
     });
 
     let mut handles = Vec::with_capacity(n_threads);
@@ -214,7 +237,7 @@ pub fn copy_tree(
         let state = Arc::clone(&state);
         let cancel = Arc::clone(&cancel);
         handles.push(std::thread::spawn(move || {
-            worker(worker_id, state, cancel, buffer_size)
+            worker(worker_id, state, cancel, buffer_size, start)
         }));
     }
 
@@ -263,14 +286,27 @@ pub fn copy_tree(
 
     let failed = (*state.failures.lock().unwrap()).clone();
 
+    // Espera inicial = tempo até o primeiro byte gravado; cópia = o resto.
+    let elapsed = start.elapsed();
+    let first_byte_nanos = state.first_byte_nanos.load(Ordering::SeqCst);
+    let copied_bytes_total = state.copied_bytes.load(Ordering::SeqCst);
+    let (first_byte_secs, copy_secs) = if first_byte_nanos > 0 && copied_bytes_total > 0 {
+        let wait = ((first_byte_nanos - 1) as f64 / 1_000_000_000.0).min(elapsed.as_secs_f64());
+        (wait, (elapsed.as_secs_f64() - wait).max(0.0))
+    } else {
+        (elapsed.as_secs_f64(), 0.0)
+    };
+
     Ok(Report {
         copied_files: state.copied_files.load(Ordering::SeqCst),
-        copied_bytes: state.copied_bytes.load(Ordering::SeqCst),
+        copied_bytes: copied_bytes_total,
         skipped_files,
         skipped_bytes,
         failed,
         cancelled: cancel.load(Ordering::SeqCst),
-        elapsed: start.elapsed(),
+        elapsed,
+        first_byte_secs,
+        copy_secs,
     })
 }
 fn build_progress(total: u64, done: u64, ema_mb: f64, state: &SharedState) -> Progress {
@@ -310,6 +346,7 @@ fn worker(
     state: Arc<SharedState>,
     cancel: Arc<AtomicBool>,
     buffer_size: usize,
+    start: Instant,
 ) {
     let mut buffer = vec![0u8; buffer_size];
     loop {
@@ -336,7 +373,16 @@ fn worker(
             }
         }
         let part = part_path_for(&job.dst);
-        let res = copy_one(&job.src, &job.dst, &part, job.size, &mut buffer, &cancel);
+        let res = copy_one(
+            &job.src,
+            &job.dst,
+            &part,
+            job.size,
+            &mut buffer,
+            &cancel,
+            &state.first_byte_nanos,
+            &start,
+        );
         {
             let mut active = state.active_files.lock().unwrap();
             if let Some(slot) = active.get_mut(worker_id) {
@@ -378,6 +424,8 @@ fn copy_one(
     expected_size: u64,
     buffer: &mut [u8],
     cancel: &AtomicBool,
+    first_byte_nanos: &AtomicU64,
+    start: &Instant,
 ) -> io::Result<u64> {
     let mut infile = File::open(src)?;
     let meta = infile.metadata()?;
@@ -405,6 +453,16 @@ fn copy_one(
                 break;
             }
             outfile.write_all(&buffer[..n])?;
+            if written == 0 {
+                // Primeiro byte gravado: marca o fim da espera inicial.
+                let now_nanos = (start.elapsed().as_nanos() as u64).saturating_add(1);
+                let _ = first_byte_nanos.compare_exchange(
+                    0,
+                    now_nanos,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+            }
             written += n as u64;
         }
         if written != expected_size {

@@ -1,10 +1,13 @@
 //! Executa o jogo do cache em um Job Object e conta o tempo jogado (Windows).
 
 use crate::cache::{
-    apply_after_close, enforce_policy, load_cache_state, save_cache_state, unix_now,
+    apply_after_close, enforce_policy, load_cache_state, remove_temporary, save_cache_state,
+    unix_now,
 };
 use crate::config::{CachePolicy, Config};
 use crate::index::Index;
+use crate::manifest::{sync_game_folder, write_manifest, FolderSyncEvent};
+use crate::perf_log::{PhaseAccum, PhaseTimer};
 use crate::saves::{find_auto_save_dirs, restore_user_saves, sync_all_saves};
 use crate::{stage_in, Progress};
 use std::fmt;
@@ -60,6 +63,15 @@ pub enum PlayPhase {
     Staging,
     Running,
     SyncingSaves { files_done: u64, files_total: u64 },
+    /// Começou o envio das alterações da pasta do jogo para a nuvem.
+    SyncingGame { files_total: u64, bytes_total: u64 },
+    /// Terminou o envio das alterações da pasta do jogo.
+    GameSynced { files_done: u64 },
+}
+
+/// Só limpa o cache depois que o envio da pasta e dos saves deu certo.
+fn should_cleanup_after_close(saves_ok: bool, folder_ok: bool) -> bool {
+    saves_ok && folder_ok
 }
 
 /// Resultado da recuperação de sessões pendentes ao abrir o launcher.
@@ -68,6 +80,19 @@ pub struct RecoveryReport {
     pub still_running: Vec<String>,
     pub synced_games: Vec<(String, String)>,
     pub errors: Vec<String>,
+}
+
+/// Dados da cópia do stage feita ao abrir um jogo (para o histórico e a UI).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StageCopyStats {
+    /// Bytes realmente copiados (sem os pulados).
+    pub bytes: u64,
+    /// Segundos até o primeiro byte gravado (espera inicial).
+    pub wait_secs: f64,
+    /// Segundos de cópia depois do primeiro byte gravado.
+    pub copy_secs: f64,
+    pub cancelled: bool,
+    pub failed: bool,
 }
 
 /// Resultado de uma execução.
@@ -81,6 +106,20 @@ pub struct PlayReport {
     pub saves_synced: bool,
     pub save_conflicts: Vec<String>,
     pub save_errors: Vec<String>,
+    /// Arquivos da pasta do jogo enviados ao fechar (só o que mudou desde o manifesto).
+    pub game_files_sent: u64,
+    /// Bytes desses arquivos.
+    pub game_bytes_sent: u64,
+    /// Arquivos que não foram sobrescritos porque a nuvem estava mais nova.
+    pub game_conflicts: Vec<String>,
+    /// Erros do envio das alterações da pasta do jogo.
+    pub game_errors: Vec<String>,
+    /// `true` quando o envio da pasta do jogo terminou sem erros (ou nada mudou).
+    pub folder_synced: bool,
+    /// `true` quando a cópia temporária foi apagada do SSD depois do envio dar certo.
+    pub temporary_removed: bool,
+    /// Tempos da cópia do stage (zerado em `play_local_only`).
+    pub stage_copy: StageCopyStats,
 }
 
 /// Guard que garante `in_use = false` e o registro do tempo, mesmo em erro/panic.
@@ -121,9 +160,12 @@ pub fn play_with_events(
     on_phase: &mut dyn FnMut(PlayPhase),
 ) -> Result<PlayReport, RunnerError> {
     let cache_root = Path::new(&config.cache_root);
+    // Tempos das gravações de estado somados numa única linha "gravacao_estado".
+    let mut state_log = PhaseAccum::start(cache_root, id, "gravacao_estado");
     on_phase(PlayPhase::Staging);
 
     // 1. Saves pendentes de uma sessão anterior: sincroniza antes de copiar.
+    let scan_phase = PhaseTimer::start(cache_root, id, "varredura");
     {
         let state = load_cache_state(cache_root)?;
         if state.entries.iter().any(|e| e.id == id && e.pending_saves) {
@@ -138,17 +180,27 @@ pub fn play_with_events(
             if let Some(e) = state.entries.iter_mut().find(|e| e.id == id) {
                 e.pending_saves = false;
             }
+            let t = Instant::now();
             save_cache_state(cache_root, &state)?;
+            state_log.add(t.elapsed());
         }
     }
+    drop(scan_phase);
 
-    // 2. stage in (copia se faltar). Se falhar, não executa nada.
+    // 2. stage in (copia se faltar; as fases dele são registradas no próprio stage_in).
     let stage = stage_in(config, index, id, Arc::clone(&cancel), on_progress)?;
     if !stage.ready {
         return Err(RunnerError::Cache(
             "stage in não completou; não vou executar".to_string(),
         ));
     }
+    let stage_copy = StageCopyStats {
+        bytes: stage.report.copied_bytes,
+        wait_secs: stage.report.first_byte_secs,
+        copy_secs: stage.report.copy_secs,
+        cancelled: stage.report.cancelled,
+        failed: !stage.report.failed.is_empty(),
+    };
 
     // 3. Restaura saves do usuário (nuvem -> externo), melhor esforço.
     {
@@ -194,7 +246,9 @@ pub fn play_with_events(
         entry.pending_saves = true;
         entry.last_used = unix_now();
     }
+    let t = Instant::now();
     save_cache_state(cache_root, &state)?;
+    state_log.add(t.elapsed());
 
     // 6. Executa (guard limpa in_use sempre) e depois sincroniza + limpa.
     #[cfg(windows)]
@@ -212,12 +266,41 @@ pub fn play_with_events(
             if let Some(e) = state.entries.iter_mut().find(|e| e.id == id) {
                 e.in_use = false;
             }
+            let t = Instant::now();
             save_cache_state(cache_root, &state)?;
+            state_log.add(t.elapsed());
         }
 
         if let Some(g) = index.games.iter_mut().find(|g| g.id == id) {
             g.playtime_secs = g.playtime_secs.saturating_add(playtime);
         }
+
+        // 5.1 Pasta do jogo: compara com o manifesto e envia só os arquivos novos/alterados.
+        let folder_sync_phase = PhaseTimer::start(cache_root, id, "copia");
+        let folder_sync = {
+            let mut on_folder_event = |ev: FolderSyncEvent| match ev {
+                FolderSyncEvent::Started { files, bytes } => on_phase(PlayPhase::SyncingGame {
+                    files_total: files,
+                    bytes_total: bytes,
+                }),
+                FolderSyncEvent::Finished { files_done } => {
+                    on_phase(PlayPhase::GameSynced { files_done })
+                }
+            };
+            sync_game_folder(config, id, &folder, &cancel, &mut on_folder_event)
+        };
+        drop(folder_sync_phase);
+        let mut game_errors = folder_sync.errors.clone();
+        let mut game_conflicts = Vec::new();
+        let mut game_files_sent = 0u64;
+        let mut game_bytes_sent = 0u64;
+        if let Some(rep) = folder_sync.report.as_ref() {
+            game_files_sent = rep.copied;
+            game_bytes_sent = rep.bytes;
+            game_conflicts = rep.conflicts.clone();
+            game_errors.extend(rep.errors.clone());
+        }
+        let folder_synced = game_errors.is_empty();
 
         let save_total = count_save_sources(cache_root, index, id);
         on_phase(PlayPhase::SyncingSaves {
@@ -230,21 +313,34 @@ pub fn play_with_events(
             files_total: save_total,
         });
         let mut saves_synced = false;
-        if !sync.has_errors() {
+        let mut temporary_removed = false;
+        if should_cleanup_after_close(!sync.has_errors(), folder_synced) {
             let mut state = load_cache_state(cache_root)?;
+            let mut temporary = false;
             if let Some(e) = state.entries.iter_mut().find(|e| e.id == id) {
                 e.pending_saves = false;
+                temporary = e.temporary;
             }
+            let t = Instant::now();
             save_cache_state(cache_root, &state)?;
+            state_log.add(t.elapsed());
             saves_synced = true;
+            // A limpeza do cache só roda depois do envio dar certo.
+            let t = Instant::now();
             match &config.cache_policy {
                 CachePolicy::None => {
                     let _ = apply_after_close(config, id);
+                    temporary_removed = temporary && !cache_root.join(&folder).exists();
                 }
                 _ => {
-                    let _ = enforce_policy(config, &[]);
+                    if temporary {
+                        temporary_removed = remove_temporary(config, id).unwrap_or(false);
+                    } else {
+                        let _ = enforce_policy(config, &[]);
+                    }
                 }
             }
+            state_log.add(t.elapsed());
         }
 
         drop(guard);
@@ -257,6 +353,13 @@ pub fn play_with_events(
             saves_synced,
             save_conflicts: sync.conflicts,
             save_errors: sync.errors,
+            game_files_sent,
+            game_bytes_sent,
+            game_conflicts,
+            game_errors,
+            folder_synced,
+            temporary_removed,
+            stage_copy,
         })
     }
     #[cfg(not(windows))]
@@ -286,12 +389,20 @@ pub fn play_local_only(
         )));
     }
 
+    let mut state_log = PhaseAccum::start(cache_root, id, "gravacao_estado");
+    let scan_phase = PhaseTimer::start(cache_root, id, "varredura");
     let mut state = load_cache_state(cache_root)?;
     if let Some(entry) = state.entries.iter_mut().find(|e| e.id == id || e.folder == folder) {
         entry.in_use = true;
+        entry.pending_saves = true;
         entry.last_used = unix_now();
     }
+    let t = Instant::now();
     save_cache_state(cache_root, &state)?;
+    state_log.add(t.elapsed());
+    // Manifesto da pasta no cache: base para enviar só o que mudar ao fechar.
+    let _ = write_manifest(cache_root, id, &cache_root.join(folder));
+    drop(scan_phase);
 
     #[cfg(windows)]
     {
@@ -301,6 +412,70 @@ pub fn play_local_only(
         };
         on_phase(PlayPhase::Running);
         let (playtime, exit_code, still_active, cancelled) = run_process(&exe_path, &cancel)?;
+
+        // O jogo fechou: limpa in_use antes de sincronizar.
+        {
+            let mut state = load_cache_state(cache_root)?;
+            if let Some(e) = state.entries.iter_mut().find(|e| e.id == id || e.folder == folder) {
+                e.in_use = false;
+                e.last_used = unix_now();
+            }
+            let t = Instant::now();
+            save_cache_state(cache_root, &state)?;
+            state_log.add(t.elapsed());
+        }
+
+        // Só envia alterações quando a pasta já existe na nuvem; jogo novo é enviado
+        // pelo fluxo de envio da pasta inteira.
+        let in_cloud = Path::new(&config.library_root).join(folder).is_dir();
+        let mut game_errors: Vec<String> = Vec::new();
+        let mut game_conflicts: Vec<String> = Vec::new();
+        let mut game_files_sent = 0u64;
+        let mut game_bytes_sent = 0u64;
+        if in_cloud {
+            let folder_sync_phase = PhaseTimer::start(cache_root, id, "copia");
+            let folder_sync = {
+                let mut on_folder_event = |ev: FolderSyncEvent| match ev {
+                    FolderSyncEvent::Started { files, bytes } => on_phase(
+                        PlayPhase::SyncingGame {
+                            files_total: files,
+                            bytes_total: bytes,
+                        },
+                    ),
+                    FolderSyncEvent::Finished { files_done } => {
+                        on_phase(PlayPhase::GameSynced { files_done })
+                    }
+                };
+                sync_game_folder(config, id, folder, &cancel, &mut on_folder_event)
+            };
+            drop(folder_sync_phase);
+            game_errors.extend(folder_sync.errors.clone());
+            if let Some(rep) = folder_sync.report.as_ref() {
+                game_files_sent = rep.copied;
+                game_bytes_sent = rep.bytes;
+                game_conflicts = rep.conflicts.clone();
+                game_errors.extend(rep.errors.clone());
+            }
+        }
+        let folder_synced = game_errors.is_empty();
+        let mut temporary_removed = false;
+        if folder_synced && in_cloud {
+            let mut state = load_cache_state(cache_root)?;
+            let mut temporary = false;
+            if let Some(e) = state.entries.iter_mut().find(|e| e.id == id || e.folder == folder) {
+                e.pending_saves = false;
+                temporary = e.temporary;
+            }
+            let t = Instant::now();
+            save_cache_state(cache_root, &state)?;
+            state_log.add(t.elapsed());
+            if temporary {
+                let t = Instant::now();
+                temporary_removed = remove_temporary(config, id).unwrap_or(false);
+                state_log.add(t.elapsed());
+            }
+        }
+
         drop(guard);
         Ok(PlayReport {
             id: id.to_string(),
@@ -311,6 +486,13 @@ pub fn play_local_only(
             saves_synced: false,
             save_conflicts: Vec::new(),
             save_errors: Vec::new(),
+            game_files_sent,
+            game_bytes_sent,
+            game_conflicts,
+            game_errors,
+            folder_synced,
+            temporary_removed,
+            stage_copy: StageCopyStats::default(),
         })
     }
     #[cfg(not(windows))]
@@ -480,7 +662,7 @@ pub fn recover_cache_entries(
         .collect();
 
     let mut report = RecoveryReport::default();
-    let mut to_sync = Vec::new();
+    let mut to_sync: Vec<(String, String, String)> = Vec::new();
 
     for entry in candidates {
         let game = index.games.iter().find(|g| g.id == entry.id);
@@ -500,10 +682,10 @@ pub fn recover_cache_entries(
         let title = game
             .map(|g| g.title.clone())
             .unwrap_or_else(|| entry.folder.clone());
-        to_sync.push((entry.id, title));
+        to_sync.push((entry.id, entry.folder, title));
     }
 
-    for (id, title) in to_sync {
+    for (id, folder, title) in to_sync {
         {
             let mut st = load_cache_state(cache_root)?;
             if let Some(e) = st.entries.iter_mut().find(|e| e.id == id) {
@@ -512,16 +694,34 @@ pub fn recover_cache_entries(
             save_cache_state(cache_root, &st)?;
         }
 
+        // Pasta do jogo: envia só o que mudou desde o manifesto (só leitura local).
+        let folder_sync = sync_game_folder(config, &id, &folder, cancel, &mut |_| {});
+        let folder_ok = folder_sync.errors.is_empty()
+            && folder_sync
+                .report
+                .as_ref()
+                .map(|r| r.errors.is_empty())
+                .unwrap_or(true);
+        if !folder_ok {
+            report.errors.push(format!(
+                "não consegui enviar as alterações de '{}' para a nuvem",
+                title
+            ));
+            continue;
+        }
+
         let sync = sync_all_saves(config, index, &id, cancel);
         if sync.has_errors() {
             report.errors.extend(sync.errors);
             continue;
         }
 
+        let mut temporary = false;
         {
             let mut st = load_cache_state(cache_root)?;
             if let Some(e) = st.entries.iter_mut().find(|e| e.id == id) {
                 e.pending_saves = false;
+                temporary = e.temporary;
             }
             save_cache_state(cache_root, &st)?;
         }
@@ -531,7 +731,11 @@ pub fn recover_cache_entries(
                 let _ = apply_after_close(config, &id);
             }
             _ => {
-                let _ = enforce_policy(config, &report.still_running);
+                if temporary {
+                    let _ = remove_temporary(config, &id);
+                } else {
+                    let _ = enforce_policy(config, &report.still_running);
+                }
             }
         }
         report.synced_games.push((id, title));
@@ -607,6 +811,7 @@ mod tests {
                 staged_at: 10,
                 in_use: true,
                 pending_saves: true,
+                temporary: false,
             }],
         };
         save_cache_state(&cache, &state).unwrap();
@@ -641,6 +846,47 @@ mod tests {
         let after = load_cache_state(&cache).unwrap();
         assert!(!after.entries[0].in_use);
         assert!(!after.entries[0].pending_saves);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn cleanup_waits_for_folder_and_saves_sync() {
+        assert!(should_cleanup_after_close(true, true));
+        assert!(
+            !should_cleanup_after_close(true, false),
+            "envio da pasta falhou: não pode limpar o cache"
+        );
+        assert!(
+            !should_cleanup_after_close(false, true),
+            "saves falharam: não pode limpar o cache"
+        );
+    }
+
+    #[test]
+    fn folder_sync_failure_blocks_cleanup() {
+        // Destino na nuvem bloqueado por um arquivo no lugar da pasta: o envio falha.
+        let base = temp_dir("folder_fail");
+        let lib = base.join("lib");
+        let cache = base.join("cache");
+        fs::create_dir_all(&lib).unwrap();
+        fs::create_dir_all(cache.join("GameA")).unwrap();
+        fs::write(cache.join("GameA").join("novo.bin"), b"dados").unwrap();
+        fs::write(lib.join("GameA"), b"isto e um arquivo, nao uma pasta").unwrap();
+
+        let config = Config::new(lib.display().to_string(), cache.display().to_string());
+        let cancel = AtomicBool::new(false);
+        let outcome = sync_game_folder(&config, "game-a", "GameA", &cancel, &mut |_| {});
+        let folder_ok = outcome.errors.is_empty()
+            && outcome
+                .report
+                .as_ref()
+                .map(|r| r.errors.is_empty())
+                .unwrap_or(true);
+        assert!(!folder_ok, "destino bloqueado deve gerar erro no envio");
+        assert!(
+            !should_cleanup_after_close(true, folder_ok),
+            "com erro no envio o cache não pode ser apagado"
+        );
         fs::remove_dir_all(&base).unwrap();
     }
 }

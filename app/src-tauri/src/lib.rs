@@ -1,6 +1,13 @@
 use cloudstage_engine::cache::{
-    dir_size, enforce_policy, free_space_bytes, list_unregistered_cache_folders, load_cache_state,
-    preload_game, remove_game, resolve_cache_path, upload_new_game, CacheEntryState, CacheState,
+    confirm_handoff, enforce_policy, free_space_bytes, game_exceeds_cache_cap,
+    list_unregistered_cache_folders, load_cache_state, preload_game, remove_game,
+    resolve_cache_path, upload_new_game, CacheEntryState, CacheState, CACHE_STATE_FILE,
+};
+use cloudstage_engine::manifest::MANIFEST_DIR;
+use cloudstage_engine::perf_log::LOG_FILE as PERF_LOG_FILE;
+use cloudstage_engine::{
+    drive_label, estimate_text, history_path, history_summary, last_copy_text, load_history,
+    record_copy, save_history, settings_text, CopyKind, CopyRecord, TransferHistory,
 };
 use cloudstage_engine::config::{
     load_config, normalize_cache_root, save_config, validate_config, CachePolicy, Config,
@@ -42,6 +49,12 @@ pub struct GameCard {
     /// "unknown" | "stable" | "unstable"
     pub stability: String,
     pub is_running: bool,
+    /// `true` só quando instável: "desconhecido" não bloqueia o Jogar.
+    pub play_blocked: bool,
+    /// Estimativa para jogos "Na Nuvem" ("de 40 a 70 min" ou "sem estimativa ainda").
+    pub estimate: Option<String>,
+    /// "Última cópia: 4m51s, 4,5 MB/s" quando há cópia no histórico.
+    pub last_copy: Option<String>,
 }
 
 /// Resultado do comando `remove_from_cache` (atualiza o card sem recarregar a biblioteca).
@@ -146,6 +159,8 @@ pub struct StageProgressPayload {
     pub files_done: u64,
     pub files_total: u64,
     pub active_files: Vec<String>,
+    /// Estimativa pelo histórico ("de 40 a 70 min"), quando existe.
+    pub estimate: Option<String>,
 }
 
 /// Evento de progresso de transferência no card (`transfer-progress`).
@@ -207,7 +222,15 @@ fn stability_label(state: StabilityState) -> &'static str {
 
 /// Status de cache considerado local (jogo já está no SSD; não depende de estabilidade da nuvem).
 fn is_local_cache_status(cache_status: &str) -> bool {
-    matches!(cache_status, "ready" | "uploading" | "local_only" | "new_ssd")
+    matches!(
+        cache_status,
+        "ready" | "uploading" | "local_only" | "new_ssd" | "handed_off"
+    )
+}
+
+/// Um jogo só bloqueia o Jogar quando está instável; "desconhecido" libera.
+fn play_blocked_by_stability(state: StabilityState) -> bool {
+    matches!(state, StabilityState::Unstable)
 }
 
 #[derive(Debug, Clone)]
@@ -254,7 +277,7 @@ pub struct PlayState {
     staging: Arc<AtomicBool>,
     scanning: Arc<AtomicBool>,
     allow_close: Arc<AtomicBool>,
-    cancel: Mutex<Arc<AtomicBool>>,
+    cancel: Arc<Mutex<Arc<AtomicBool>>>,
     transfer: Arc<Mutex<Option<ActiveTransfer>>>,
     stability: Arc<Mutex<HashMap<String, StabilityEntry>>>,
     stability_worker_started: AtomicBool,
@@ -268,10 +291,33 @@ impl Default for PlayState {
             staging: Arc::new(AtomicBool::new(false)),
             scanning: Arc::new(AtomicBool::new(false)),
             allow_close: Arc::new(AtomicBool::new(false)),
-            cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
+            cancel: Arc::new(Mutex::new(Arc::new(AtomicBool::new(false)))),
             transfer: Arc::new(Mutex::new(None)),
             stability: Arc::new(Mutex::new(HashMap::new())),
             stability_worker_started: AtomicBool::new(false),
+        }
+    }
+}
+
+/// Arcs do `PlayState` clonáveis para iniciar a execução fora do comando (inclusive de
+/// dentro do callback do diálogo de confirmação).
+#[derive(Clone)]
+struct PlayHandles {
+    running: Arc<AtomicBool>,
+    running_game_id: Arc<Mutex<Option<String>>>,
+    staging: Arc<AtomicBool>,
+    cancel: Arc<Mutex<Arc<AtomicBool>>>,
+    transfer: Arc<Mutex<Option<ActiveTransfer>>>,
+}
+
+impl PlayState {
+    fn handles(&self) -> PlayHandles {
+        PlayHandles {
+            running: Arc::clone(&self.running),
+            running_game_id: Arc::clone(&self.running_game_id),
+            staging: Arc::clone(&self.staging),
+            cancel: Arc::clone(&self.cancel),
+            transfer: Arc::clone(&self.transfer),
         }
     }
 }
@@ -422,6 +468,78 @@ fn format_playtime(secs: u64) -> String {
     }
 }
 
+/// Soma real do que está no cache SSD, incluindo cópias em andamento (`.cstage.part`).
+/// Ignora os metadados internos (`cache_state.json` e a pasta `.cloudstage` dos manifestos).
+fn compute_cache_usage(cache_root: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![cache_root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                if dir.as_path() == cache_root && name == MANIFEST_DIR {
+                    continue;
+                }
+                stack.push(path);
+            } else if ft.is_file() {
+                if dir.as_path() == cache_root
+                    && (name == CACHE_STATE_FILE
+                        || name == format!("{}.tmp", CACHE_STATE_FILE)
+                        || name == PERF_LOG_FILE)
+                {
+                    continue;
+                }
+                if let Ok(md) = entry.metadata() {
+                    total = total.saturating_add(md.len());
+                }
+            }
+        }
+    }
+    total
+}
+
+/// Carrega o histórico de transferências (ao lado do `config.json`).
+fn load_transfer_history(base_dir: &Path) -> TransferHistory {
+    load_history(&history_path(base_dir))
+}
+
+/// Grava uma cópia concluída no histórico (as regras de 50 MB/erro/cancelamento ficam no engine).
+fn record_transfer(
+    config_path: &Path,
+    kind: CopyKind,
+    id: &str,
+    bytes: u64,
+    wait_secs: f64,
+    copy_secs: f64,
+    cancelled: bool,
+    failed: bool,
+) {
+    let Some(base_dir) = config_path.parent() else {
+        return;
+    };
+    let rec = CopyRecord {
+        kind,
+        id: id.to_string(),
+        bytes,
+        wait_secs,
+        copy_secs,
+        cancelled,
+        failed,
+    };
+    let _ = record_copy(&history_path(base_dir), &rec);
+}
+
 fn build_cache_info(config_path: &Path) -> (HashMap<String, CacheEntryState>, Option<CacheSummary>) {
     if !config_path.is_file() {
         return (HashMap::new(), None);
@@ -439,7 +557,7 @@ fn build_cache_info(config_path: &Path) -> (HashMap<String, CacheEntryState>, Op
         status_map.insert(entry.id.clone(), entry.state.clone());
     }
     // Soma real dos arquivos no cache, incluindo cópias em andamento (`.cstage.part`).
-    let used_bytes = dir_size(cache_root);
+    let used_bytes = compute_cache_usage(cache_root);
 
     let (policy_mode, limit_gb) = match &config.cache_policy {
         CachePolicy::None => ("none".to_string(), None),
@@ -474,106 +592,133 @@ fn ensure_stability_worker(app: &tauri::AppHandle, state: &PlayState) {
         Arc::new(Mutex::new(std::collections::HashSet::new()));
 
     std::thread::spawn(move || loop {
-        std::thread::sleep(STABILITY_CHECK_INTERVAL);
-
-        let Ok(base_dir) = resolve_base_dir() else {
-            continue;
-        };
-        let config_path = base_dir.join("config.json");
-        let index_path = base_dir.join("library_index.json");
-        if !config_path.is_file() || !index_path.is_file() {
-            continue;
-        }
-        let Ok(config) = load_config(&config_path) else {
-            continue;
-        };
-        let Ok(index) = load_index(&index_path) else {
-            continue;
-        };
-        let (cache_map, _) = build_cache_info(&config_path);
-
-        // Jogos para medir: não prontos no SSD e ainda não estáveis.
-        let pending: Vec<(String, String)> = {
-            let Ok(guard) = stability.lock() else {
-                continue;
-            };
-            index
-                .games
-                .iter()
-                .filter_map(|g| {
-                    let is_ready = matches!(cache_map.get(&g.id), Some(CacheEntryState::Ready));
-                    if is_ready {
-                        return None;
-                    }
-                    let stable = guard
-                        .get(&g.id)
-                        .map(|e| e.state == StabilityState::Stable)
-                        .unwrap_or(false);
-                    if stable {
-                        return None;
-                    }
-                    Some((g.id.clone(), g.folder.clone()))
-                })
-                .collect()
-        };
-
-        if pending.is_empty() {
-            continue;
-        }
-
-        let lib_root = PathBuf::from(&config.library_root);
-        let mut updates = Vec::new();
-        // Uma pasta por vez, com timeout por pasta.
-        for (id, folder) in pending {
-            if in_flight.lock().map(|s| s.contains(&id)).unwrap_or(true) {
-                continue;
+        // Primeira medição logo depois de abrir (os cards mostram "Verificando..." até lá);
+        // as seguintes a cada 30 s.
+        std::thread::sleep(Duration::from_secs(1));
+        let mut first_pass = true;
+        loop {
+            if first_pass {
+                first_pass = false;
+            } else {
+                std::thread::sleep(STABILITY_CHECK_INTERVAL);
             }
-            if let Ok(mut s) = in_flight.lock() {
-                s.insert(id.clone());
-            }
-            let game_dir = lib_root.join(&folder);
-            let (tx, rx) = std::sync::mpsc::channel();
-            let in_flight_cb = Arc::clone(&in_flight);
-            let id_cb = id.clone();
-            std::thread::spawn(move || {
-                let res = measure_game_folder(&game_dir);
-                if let Ok(mut s) = in_flight_cb.lock() {
-                    s.remove(&id_cb);
-                }
-                let _ = tx.send(res);
-            });
-            let measured = match rx.recv_timeout(STABILITY_MEASURE_TIMEOUT) {
-                Ok(Ok(snap)) => Some(snap),
-                _ => None, // timeout ou erro -> desconhecido (nunca bloqueia)
-            };
-
-            let (prev_state, prev_size, new_state, new_size) = {
-                let Ok(mut guard) = stability.lock() else {
-                    continue;
-                };
-                let entry = guard.entry(id.clone()).or_insert(StabilityEntry {
-                    last: None,
-                    state: StabilityState::Unknown,
-                });
-                let prev_state = entry.state;
-                let prev_size = entry.last.map(|s| s.size_bytes);
-                let new_state = apply_stability(entry, measured);
-                let new_size = entry.last.map(|s| s.size_bytes).unwrap_or(0);
-                (prev_state, prev_size, new_state, new_size)
-            };
-            if new_state != prev_state || Some(new_size) != prev_size {
-                updates.push(GameStabilityUpdate {
-                    id,
-                    stability: stability_label(new_state).to_string(),
-                    size_bytes: new_size,
-                });
-            }
-        }
-
-        if !updates.is_empty() {
-            let _ = app_handle.emit("stability-updated", updates);
+            stability_pass(&app_handle, &stability, &in_flight);
         }
     });
+}
+
+/// Uma passada do worker de estabilidade: mede, uma pasta por vez, os jogos ainda não estáveis.
+fn stability_pass(
+    app_handle: &tauri::AppHandle,
+    stability: &Arc<Mutex<HashMap<String, StabilityEntry>>>,
+    in_flight: &Arc<Mutex<std::collections::HashSet<String>>>,
+) {
+    let Ok(base_dir) = resolve_base_dir() else {
+        return;
+    };
+    let config_path = base_dir.join("config.json");
+    let index_path = base_dir.join("library_index.json");
+    if !config_path.is_file() || !index_path.is_file() {
+        return;
+    }
+    let Ok(config) = load_config(&config_path) else {
+        return;
+    };
+    let Ok(index) = load_index(&index_path) else {
+        return;
+    };
+    let (cache_map, _) = build_cache_info(&config_path);
+
+    // Jogos para medir: não estão no SSD (ready/handed_off/uploading/local_only) e ainda não
+    // ficaram estáveis depois de duas medições iguais.
+    let pending: Vec<(String, String)> = {
+        let Ok(guard) = stability.lock() else {
+            return;
+        };
+        index
+            .games
+            .iter()
+            .filter_map(|g| {
+                let is_local = matches!(
+                    cache_map.get(&g.id),
+                    Some(
+                        CacheEntryState::Ready
+                            | CacheEntryState::HandedOff
+                            | CacheEntryState::Uploading
+                            | CacheEntryState::LocalOnly
+                    )
+                );
+                if is_local {
+                    return None;
+                }
+                let stable = guard
+                    .get(&g.id)
+                    .map(|e| e.state == StabilityState::Stable)
+                    .unwrap_or(false);
+                if stable {
+                    return None;
+                }
+                Some((g.id.clone(), g.folder.clone()))
+            })
+            .collect()
+    };
+
+    if pending.is_empty() {
+        return;
+    }
+
+    let lib_root = PathBuf::from(&config.library_root);
+    let mut updates = Vec::new();
+    // Uma pasta por vez, com timeout por pasta.
+    for (id, folder) in pending {
+        if in_flight.lock().map(|s| s.contains(&id)).unwrap_or(true) {
+            continue;
+        }
+        if let Ok(mut s) = in_flight.lock() {
+            s.insert(id.clone());
+        }
+        let game_dir = lib_root.join(&folder);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let in_flight_cb = Arc::clone(in_flight);
+        let id_cb = id.clone();
+        std::thread::spawn(move || {
+            let res = measure_game_folder(&game_dir);
+            if let Ok(mut s) = in_flight_cb.lock() {
+                s.remove(&id_cb);
+            }
+            let _ = tx.send(res);
+        });
+        let measured = match rx.recv_timeout(STABILITY_MEASURE_TIMEOUT) {
+            Ok(Ok(snap)) => Some(snap),
+            _ => None, // timeout ou erro -> desconhecido (nunca bloqueia)
+        };
+
+        let (prev_state, prev_size, new_state, new_size) = {
+            let Ok(mut guard) = stability.lock() else {
+                continue;
+            };
+            let entry = guard.entry(id.clone()).or_insert(StabilityEntry {
+                last: None,
+                state: StabilityState::Unknown,
+            });
+            let prev_state = entry.state;
+            let prev_size = entry.last.map(|s| s.size_bytes);
+            let new_state = apply_stability(entry, measured);
+            let new_size = entry.last.map(|s| s.size_bytes).unwrap_or(0);
+            (prev_state, prev_size, new_state, new_size)
+        };
+        if new_state != prev_state || Some(new_size) != prev_size {
+            updates.push(GameStabilityUpdate {
+                id,
+                stability: stability_label(new_state).to_string(),
+                size_bytes: new_size,
+            });
+        }
+    }
+
+    if !updates.is_empty() {
+        let _ = app_handle.emit("stability-updated", updates);
+    }
 }
 
 fn cache_state_label(s: &CacheEntryState) -> &'static str {
@@ -582,6 +727,7 @@ fn cache_state_label(s: &CacheEntryState) -> &'static str {
         CacheEntryState::Staging => "staging",
         CacheEntryState::Uploading => "uploading",
         CacheEntryState::LocalOnly => "local_only",
+        CacheEntryState::HandedOff => "handed_off",
     }
 }
 
@@ -596,6 +742,7 @@ fn list_games(app: tauri::AppHandle, state: tauri::State<'_, PlayState>) -> Resu
     let config_found = config_path.is_file();
 
     let (cache_map, cache_summary) = build_cache_info(&config_path);
+    let transfer_history = load_transfer_history(&base_dir);
     let loaded_cfg = if config_found {
         load_config(&config_path).ok()
     } else {
@@ -636,19 +783,30 @@ fn list_games(app: tauri::AppHandle, state: tauri::State<'_, PlayState>) -> Resu
             }
             .to_string();
 
-            let stability = if is_local_cache_status(&cache_status) {
-                "stable".to_string()
+            let stability_state = if is_local_cache_status(&cache_status) {
+                StabilityState::Stable
             } else {
-                let entry = stability_guard.entry(g.id.clone()).or_insert_with(|| StabilityEntry {
-                    last: Some(FolderSnapshot {
-                        size_bytes: g.size_bytes,
-                        file_count: g.file_count,
-                    }),
+                // Sem duas medições ainda: "desconhecido" (Jogar liberado, selo cinza).
+                let entry = stability_guard.entry(g.id.clone()).or_insert(StabilityEntry {
+                    last: None,
                     state: StabilityState::Unknown,
                 });
-                stability_label(entry.state).to_string()
+                entry.state
             };
+            let stability = stability_label(stability_state).to_string();
+            let play_blocked = !is_local_cache_status(&cache_status)
+                && play_blocked_by_stability(stability_state);
             let is_running = running_game_id.as_deref() == Some(g.id.as_str());
+            let estimate = if cache_status == "cloud" {
+                Some(estimate_text(
+                    &transfer_history,
+                    CopyKind::Stage.as_str(),
+                    g.size_bytes,
+                ))
+            } else {
+                None
+            };
+            let last_copy = last_copy_text(&transfer_history, &g.id);
 
             games.push(GameCard {
                 id: g.id,
@@ -660,6 +818,9 @@ fn list_games(app: tauri::AppHandle, state: tauri::State<'_, PlayState>) -> Resu
                 cache_status,
                 stability,
                 is_running,
+                play_blocked,
+                estimate,
+                last_copy,
             });
         }
     }
@@ -699,6 +860,9 @@ fn list_games(app: tauri::AppHandle, state: tauri::State<'_, PlayState>) -> Resu
                     cache_status: cache_state_label(&entry.state).to_string(),
                     stability: "stable".to_string(),
                     is_running,
+                    play_blocked: false,
+                    estimate: None,
+                    last_copy: last_copy_text(&transfer_history, &entry.id),
                 });
             }
         }
@@ -713,7 +877,7 @@ fn list_games(app: tauri::AppHandle, state: tauri::State<'_, PlayState>) -> Resu
                     let local_id = format!("local:{}", folder);
                     let is_running = running_game_id.as_deref() == Some(local_id.as_str());
                     games.push(GameCard {
-                        id: local_id,
+                        id: local_id.clone(),
                         folder: scanned.folder,
                         title: scanned.title,
                         size_bytes: scanned.size_bytes,
@@ -722,6 +886,9 @@ fn list_games(app: tauri::AppHandle, state: tauri::State<'_, PlayState>) -> Resu
                         cache_status: "new_ssd".to_string(),
                         stability: "stable".to_string(),
                         is_running,
+                        play_blocked: false,
+                        estimate: None,
+                        last_copy: last_copy_text(&transfer_history, &local_id),
                     });
                 }
             }
@@ -993,6 +1160,13 @@ fn remove_from_cache(
         {
             return Err("Confirmação necessária: este jogo ainda não está na nuvem.".to_string());
         }
+        if entry.state == CacheEntryState::HandedOff && !force_remove {
+            return Err(
+                "Confirmação necessária: este jogo foi entregue ao TeleDisco e ainda não foi \
+                 confirmado. Confirme o envio na aba Transferências antes de remover do SSD."
+                    .to_string(),
+            );
+        }
         if entry.pending_saves && !force_remove {
             return Err("Não é possível remover: o jogo possui saves pendentes de sincronização.".to_string());
         }
@@ -1103,6 +1277,17 @@ fn spawn_upload_worker(
                     final_id = game.id;
                     let _ = save_index(&index_path, &index);
                 }
+                // Histórico: envio concluído (só grava se passar nas regras do engine).
+                record_transfer(
+                    &config_path,
+                    CopyKind::Upload,
+                    &final_id,
+                    rep.report.copied_bytes,
+                    rep.report.first_byte_secs,
+                    rep.report.copy_secs,
+                    rep.report.cancelled,
+                    !rep.report.failed.is_empty(),
+                );
                 let _ = enforce_policy(&config, &[]);
                 let (_, cache_summary) = build_cache_info(&config_path);
                 let _ = app.emit(
@@ -1113,8 +1298,11 @@ fn spawn_upload_worker(
                         kind: "upload".to_string(),
                         ok: true,
                         cancelled: false,
-                        cache_status: Some("ready".to_string()),
-                        message: Some(format!("\"{}\" enviado para a nuvem.", title)),
+                        cache_status: Some("handed_off".to_string()),
+                        message: Some(format!(
+                            "\"{}\" enviado para a nuvem. Confira a aba Transferências do TeleDisco.",
+                            title
+                        )),
                         cache_summary,
                     },
                 );
@@ -1160,13 +1348,17 @@ fn spawn_upload_worker(
 }
 
 /// Inicia a cópia (se necessária) e execução de um jogo em thread separada.
-#[tauri::command]
-fn play_game(
+/// Inicia a cópia (se necessária) e execução de um jogo em thread separada.
+///
+/// Recebe os `PlayHandles` (Arcs do `PlayState`) para poder ser chamada tanto pelo comando
+/// quanto pelo callback do diálogo de confirmação do teto de cache.
+fn begin_play(
     app: tauri::AppHandle,
-    state: tauri::State<'_, PlayState>,
+    handles: PlayHandles,
     id: String,
     folder: Option<String>,
 ) -> Result<(), String> {
+    let state = handles;
     if state
         .running
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -1259,6 +1451,9 @@ fn play_game(
             let id_phase = id.clone();
 
             let mut on_phase = move |phase: PlayPhase| {
+                if emit_game_sync_event(&app_phase, &phase, &id_phase) {
+                    return;
+                }
                 if matches!(phase, PlayPhase::Running) {
                     emit_status(&app_phase, "running", "Em execução", Some(&id_phase));
                 }
@@ -1294,6 +1489,9 @@ fn play_game(
                             cache_summary,
                         },
                     );
+                    if report.temporary_removed {
+                        show_temporary_removed_dialog(&app);
+                    }
 
                     // Item 4: retoma envio da pasta inteira automaticamente (incremental).
                     let upload_cancel = Arc::new(AtomicBool::new(false));
@@ -1354,6 +1552,29 @@ fn play_game(
         .map(|e| e.state == CacheEntryState::Ready)
         .unwrap_or(false);
 
+    // Estimativa pelo histórico (a barra de progresso mostra isso até haver 10 s de dados).
+    let stage_estimate = if already_ready {
+        None
+    } else {
+        let game_size = index
+            .games
+            .iter()
+            .find(|g| g.id == id)
+            .map(|g| g.size_bytes)
+            .unwrap_or(0);
+        if game_size == 0 {
+            None
+        } else {
+            let base = config_path.parent().unwrap_or(Path::new("."));
+            let history = load_transfer_history(base);
+            Some(estimate_text(
+                &history,
+                CopyKind::Stage.as_str(),
+                game_size,
+            ))
+        }
+    };
+
     let transfer_guard = if already_ready {
         None
     } else {
@@ -1392,42 +1613,49 @@ fn play_game(
                     files_done: p.files_done,
                     files_total: p.files_total,
                     active_files: p.active_files.clone(),
+                    estimate: stage_estimate.clone(),
                 },
             );
         };
 
-        let mut on_phase = move |phase: PlayPhase| match phase {
-            PlayPhase::Staging => {
-                emit_status(
-                    &app_phase,
-                    "staging",
-                    "Preparando arquivos do jogo...",
-                    Some(&id_phase),
-                );
+        let mut on_phase = move |phase: PlayPhase| {
+            if emit_game_sync_event(&app_phase, &phase, &id_phase) {
+                return;
             }
-            PlayPhase::Running => {
-                staging_cb.store(false, Ordering::SeqCst);
-                let _ = transfer_guard.take();
-                emit_status(&app_phase, "running", "Em execução", Some(&id_phase));
-            }
-            PlayPhase::SyncingSaves {
-                files_done,
-                files_total,
-            } => {
-                emit_status_payload(
-                    &app_phase,
-                    PlayStatusPayload {
-                        phase: "syncing_saves".to_string(),
-                        message: "Enviando saves...".to_string(),
-                        game_id: Some(id_phase.clone()),
-                        files_done: Some(files_done),
-                        files_total: Some(files_total),
-                        playtime_secs: None,
-                        cache_status: None,
-                        saves_synced: None,
-                        cache_summary: None,
-                    },
-                );
+            match phase {
+                PlayPhase::Staging => {
+                    emit_status(
+                        &app_phase,
+                        "staging",
+                        "Preparando arquivos do jogo...",
+                        Some(&id_phase),
+                    );
+                }
+                PlayPhase::Running => {
+                    staging_cb.store(false, Ordering::SeqCst);
+                    let _ = transfer_guard.take();
+                    emit_status(&app_phase, "running", "Em execução", Some(&id_phase));
+                }
+                PlayPhase::SyncingSaves {
+                    files_done,
+                    files_total,
+                } => {
+                    emit_status_payload(
+                        &app_phase,
+                        PlayStatusPayload {
+                            phase: "syncing_saves".to_string(),
+                            message: "Enviando saves...".to_string(),
+                            game_id: Some(id_phase.clone()),
+                            files_done: Some(files_done),
+                            files_total: Some(files_total),
+                            playtime_secs: None,
+                            cache_status: None,
+                            saves_synced: None,
+                            cache_summary: None,
+                        },
+                    );
+                }
+                PlayPhase::SyncingGame { .. } | PlayPhase::GameSynced { .. } => {}
             }
         };
 
@@ -1443,6 +1671,17 @@ fn play_game(
 
         match result {
             Ok(report) => {
+                // Histórico: cópia do stage concluída (só grava se passar nas regras do engine).
+                record_transfer(
+                    &config_path,
+                    CopyKind::Stage,
+                    &id,
+                    report.stage_copy.bytes,
+                    report.stage_copy.wait_secs,
+                    report.stage_copy.copy_secs,
+                    report.stage_copy.cancelled,
+                    report.stage_copy.failed,
+                );
                 if let Err(e) = save_index(&index_path, &index) {
                     drop(running_guard);
                     emit_status(
@@ -1483,6 +1722,9 @@ fn play_game(
                         cache_summary,
                     },
                 );
+                if report.temporary_removed {
+                    show_temporary_removed_dialog(&app);
+                }
             }
             Err(e) => {
                 drop(running_guard);
@@ -1492,6 +1734,334 @@ fn play_game(
     });
 
     Ok(())
+}
+
+fn format_gb(bytes: u64) -> String {
+    format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+}
+
+fn format_mb(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+}
+
+/// Texto do diálogo quando o jogo não cabe no cache configurado (teto `limit_gb` ou `none`).
+fn oversize_notice(config: &Config, game_size: u64) -> Option<String> {
+    if let Some(gb) = game_exceeds_cache_cap(config, game_size) {
+        return Some(format!(
+            "Este jogo ({}) é maior que o teto do cache ({} GB). Ele será copiado, aberto e apagado do SSD quando você fechar.",
+            format_gb(game_size),
+            gb
+        ));
+    }
+    if matches!(config.cache_policy, CachePolicy::None) {
+        return Some(format!(
+            "Este jogo ({}) está com o cache no modo sem cache. Ele será copiado, aberto e apagado do SSD quando você fechar.",
+            format_gb(game_size)
+        ));
+    }
+    None
+}
+
+/// Mostra um diálogo com "OK" e "Abrir configurações". O clique em "OK" roda `on_ok`;
+/// "Abrir configurações" avisa a interface (`open-settings`).
+fn confirm_dialog_with_settings(
+    app: &tauri::AppHandle,
+    title: &str,
+    message: &str,
+    on_ok: impl FnOnce() + Send + 'static,
+) {
+    let app_open = app.clone();
+    app.dialog()
+        .message(message.to_string())
+        .title(title.to_string())
+        .kind(MessageDialogKind::Info)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "OK".to_string(),
+            "Abrir configurações".to_string(),
+        ))
+        .show(move |confirmed| {
+            if confirmed {
+                on_ok();
+            } else {
+                let _ = app_open.emit("open-settings", ());
+            }
+        });
+}
+
+/// Avisa que a cópia temporária (maior que o teto) foi apagada do SSD depois do envio.
+fn show_temporary_removed_dialog(app: &tauri::AppHandle) {
+    confirm_dialog_with_settings(
+        app,
+        "Jogo apagado do SSD",
+        "O jogo foi apagado do SSD porque é maior que o teto de cache. Aumente o teto em Configurações para mantê-lo.",
+        || {},
+    );
+}
+
+/// Recusa o pré-carregamento (modo `none` ou jogo maior que o teto) com o mesmo diálogo.
+fn show_preload_refused_dialog(app: &tauri::AppHandle, id: &str, message: &str) {
+    confirm_dialog_with_settings(app, "Pré-carregar no SSD", message, || {});
+    // Garante que o card saia do estado "Pré-carregando...".
+    let _ = app.emit(
+        "transfer-finished",
+        TransferFinishedPayload {
+            id: id.to_string(),
+            orig_id: None,
+            kind: "preload".to_string(),
+            ok: false,
+            cancelled: true,
+            cache_status: None,
+            message: None,
+            cache_summary: None,
+        },
+    );
+}
+
+/// Emite os eventos de envio das alterações da pasta do jogo (`syncing_game` / `game_synced`).
+fn emit_game_sync_event(app: &tauri::AppHandle, phase: &PlayPhase, game_id: &str) -> bool {
+    match phase {
+        PlayPhase::SyncingGame {
+            files_total,
+            bytes_total,
+        } => {
+            emit_status_payload(
+                app,
+                PlayStatusPayload {
+                    phase: "syncing_game".to_string(),
+                    message: format!(
+                        "Enviando alterações ({} arquivos, {})",
+                        files_total,
+                        format_mb(*bytes_total)
+                    ),
+                    game_id: Some(game_id.to_string()),
+                    files_done: None,
+                    files_total: Some(*files_total),
+                    playtime_secs: None,
+                    cache_status: None,
+                    saves_synced: None,
+                    cache_summary: None,
+                },
+            );
+            true
+        }
+        PlayPhase::GameSynced { files_done } => {
+            emit_status_payload(
+                app,
+                PlayStatusPayload {
+                    phase: "game_synced".to_string(),
+                    message: format!("{} arquivos enviados", files_done),
+                    game_id: Some(game_id.to_string()),
+                    files_done: Some(*files_done),
+                    files_total: None,
+                    playtime_secs: None,
+                    cache_status: None,
+                    saves_synced: None,
+                    cache_summary: None,
+                },
+            );
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Inicia a cópia (se necessária) e execução de um jogo. Quando o jogo é maior que o teto do
+/// cache (ou o modo é `none`), confirma com o usuário antes de copiar.
+#[tauri::command]
+fn play_game(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, PlayState>,
+    id: String,
+    folder: Option<String>,
+) -> Result<(), String> {
+    let base_dir = resolve_base_dir()?;
+    let config_path = base_dir.join("config.json");
+    let index_path = base_dir.join("library_index.json");
+    let config = load_config(&config_path).map_err(|e| e.to_string())?;
+    let handles = state.handles();
+
+    let folder_hint = folder
+        .clone()
+        .or_else(|| id.strip_prefix("local:").map(|s| s.to_string()))
+        .unwrap_or_default();
+    let cache_state =
+        load_cache_state(Path::new(&config.cache_root)).unwrap_or_else(|_| CacheState::empty());
+    let local_entry = cache_state
+        .entries
+        .iter()
+        .find(|e| e.id == id || (!folder_hint.is_empty() && e.folder == folder_hint));
+    let is_local_play = id.starts_with("local:")
+        || local_entry
+            .map(|e| matches!(e.state, CacheEntryState::LocalOnly | CacheEntryState::Uploading))
+            .unwrap_or(false);
+
+    if !is_local_play {
+        let game_size = if index_path.is_file() {
+            load_index(&index_path)
+                .ok()
+                .and_then(|idx| idx.games.iter().find(|g| g.id == id).map(|g| g.size_bytes))
+        } else {
+            None
+        }
+        .or_else(|| local_entry.map(|e| e.size_bytes));
+        if let Some(size) = game_size {
+            if let Some(msg) = oversize_notice(&config, size) {
+                // Estimativa pelo histórico também no diálogo do teto menor que o jogo.
+                let history = load_transfer_history(&base_dir);
+                let msg = format!(
+                    "{}\n\nDownload estimado: {}",
+                    msg,
+                    estimate_text(&history, CopyKind::Stage.as_str(), size)
+                );
+                let app_err = app.clone();
+                let id_err = id.clone();
+                let handles_ok = handles.clone();
+                let folder_ok = folder.clone();
+                confirm_dialog_with_settings(
+                    &app,
+                    "Jogo maior que o teto do cache",
+                    &msg,
+                    move || {
+                        if let Err(e) = begin_play(
+                            app_err.clone(),
+                            handles_ok,
+                            id_err.clone(),
+                            folder_ok.clone(),
+                        ) {
+                            emit_status(&app_err, "error", e, Some(&id_err));
+                        }
+                    },
+                );
+                return Ok(());
+            }
+        }
+    }
+
+    begin_play(app, handles, id, folder)
+}
+
+/// Resultado da confirmação de entrega (`handed_off` -> `ready`).
+#[derive(Debug, Clone, Serialize)]
+pub struct HandoffResult {
+    pub confirmed: bool,
+    pub cache_status: Option<String>,
+    pub cache_summary: Option<CacheSummary>,
+}
+
+/// Confirma que o usuário conferiu a aba Transferências do TeleDisco: `handed_off` vira `ready`.
+#[tauri::command]
+fn confirm_handoff_cmd(id: String) -> Result<HandoffResult, String> {
+    let base_dir = resolve_base_dir()?;
+    let config_path = base_dir.join("config.json");
+    let config = load_config(&config_path).map_err(|e| e.to_string())?;
+    let cache_root = Path::new(&config.cache_root);
+    let confirmed = confirm_handoff(cache_root, &id).map_err(|e| e.to_string())?;
+    let (_, cache_summary) = build_cache_info(&config_path);
+    let cache_status = game_cache_status(&config_path, &id);
+    Ok(HandoffResult {
+        confirmed,
+        cache_status: Some(cache_status),
+        cache_summary,
+    })
+}
+
+/// Resumo atual do cache SSD (uso real, incluindo cópias em andamento, e espaço livre).
+#[tauri::command]
+fn get_cache_summary() -> Result<Option<CacheSummary>, String> {
+    let base_dir = resolve_base_dir()?;
+    let config_path = base_dir.join("config.json");
+    let (_, summary) = build_cache_info(&config_path);
+    Ok(summary)
+}
+
+/// Estado de cache atual de um jogo (para atualizar o card sem recarregar a lista).
+#[derive(Debug, Clone, Serialize)]
+pub struct CardState {
+    pub id: String,
+    pub cache_status: Option<String>,
+    pub cache_summary: Option<CacheSummary>,
+    /// Estimativa para jogos "Na Nuvem".
+    pub estimate: Option<String>,
+    /// "Última cópia: 4m51s, 4,5 MB/s" quando há cópia no histórico.
+    pub last_copy: Option<String>,
+}
+
+#[tauri::command]
+fn get_card_state(id: String) -> Result<CardState, String> {
+    let base_dir = resolve_base_dir()?;
+    let config_path = base_dir.join("config.json");
+    let index_path = base_dir.join("library_index.json");
+    let (cache_map, cache_summary) = build_cache_info(&config_path);
+    let cache_status = cache_map
+        .get(&id)
+        .map(|st| cache_state_label(st).to_string());
+    let history = load_transfer_history(&base_dir);
+    let last_copy = last_copy_text(&history, &id);
+    let is_cloud = cache_status.as_deref().unwrap_or("cloud") == "cloud";
+    let estimate = if is_cloud && index_path.is_file() {
+        load_index(&index_path).ok().and_then(|idx| {
+            idx.games
+                .iter()
+                .find(|g| g.id == id)
+                .map(|g| estimate_text(&history, CopyKind::Stage.as_str(), g.size_bytes))
+        })
+    } else {
+        None
+    };
+    Ok(CardState {
+        id,
+        cache_status,
+        cache_summary,
+        estimate,
+        last_copy,
+    })
+}
+
+/// Resumo do histórico de transferências mostrado em Configurações.
+#[derive(Debug, Clone, Serialize)]
+pub struct HistoryInfo {
+    pub copies: usize,
+    pub avg_mb_per_s: f64,
+    pub drive: String,
+    pub label: String,
+}
+
+fn build_history_info(base_dir: &Path) -> HistoryInfo {
+    let config_path = base_dir.join("config.json");
+    let config = load_config(&config_path).ok();
+    let history = load_transfer_history(base_dir);
+    let drive = config
+        .as_ref()
+        .map(|c| drive_label(&c.library_root))
+        .unwrap_or_default();
+    let sum = history_summary(&history);
+    let label = if drive.is_empty() {
+        "Configure a biblioteca para ver a velocidade média.".to_string()
+    } else {
+        settings_text(&history, &drive)
+    };
+    HistoryInfo {
+        copies: sum.copies,
+        avg_mb_per_s: sum.avg_mb_per_s,
+        drive,
+        label,
+    }
+}
+
+/// Linha das Configurações: "Velocidade média do T:: X MB/s (N cópias)".
+#[tauri::command]
+fn get_history_summary() -> Result<HistoryInfo, String> {
+    let base_dir = resolve_base_dir()?;
+    Ok(build_history_info(&base_dir))
+}
+
+/// Botão "Limpar histórico": esvazia o histórico (sem apagar outros arquivos).
+#[tauri::command]
+fn clear_history() -> Result<HistoryInfo, String> {
+    let base_dir = resolve_base_dir()?;
+    let path = history_path(&base_dir);
+    save_history(&path, &TransferHistory::empty()).map_err(|e| e.to_string())?;
+    Ok(build_history_info(&base_dir))
 }
 
 /// Pré-carrega um jogo da nuvem no SSD sem executá-lo.
@@ -1506,10 +2076,12 @@ fn preload_game_cmd(
     let index_path = base_dir.join("library_index.json");
     let config = load_config(&config_path).map_err(|e| e.to_string())?;
     if matches!(config.cache_policy, CachePolicy::None) {
-        return Err(
-            "No modo sem cache o jogo seria apagado em seguida; mude a política nas Configurações."
-                .to_string(),
+        show_preload_refused_dialog(
+            &app,
+            &id,
+            "No modo sem cache o jogo seria apagado em seguida; mude a política nas Configurações.",
         );
+        return Ok(());
     }
     let index = load_index(&index_path).map_err(|e| e.to_string())?;
     let game = index
@@ -1517,6 +2089,17 @@ fn preload_game_cmd(
         .iter()
         .find(|g| g.id == id)
         .ok_or_else(|| format!("Jogo '{}' não encontrado no índice.", id))?;
+    // Jogo maior que o teto: recusado com a mesma explicação e os mesmos botões.
+    if let Some(msg) = oversize_notice(&config, game.size_bytes) {
+        let history = load_transfer_history(&base_dir);
+        let msg = format!(
+            "{}\n\nDownload estimado: {}",
+            msg,
+            estimate_text(&history, CopyKind::Preload.as_str(), game.size_bytes)
+        );
+        show_preload_refused_dialog(&app, &id, &msg);
+        return Ok(());
+    }
     let title = game.title.clone();
     let folder = game.folder.clone();
 
@@ -1556,6 +2139,17 @@ fn preload_game_cmd(
 
         match res {
             Ok(rep) => {
+                // Histórico: cópia do pré-carregamento (só grava se passar nas regras).
+                record_transfer(
+                    &config_path,
+                    CopyKind::Preload,
+                    &id,
+                    rep.report.copied_bytes,
+                    rep.report.first_byte_secs,
+                    rep.report.copy_secs,
+                    rep.report.cancelled,
+                    !rep.report.failed.is_empty(),
+                );
                 let _ = app.emit(
                     "transfer-finished",
                     TransferFinishedPayload {
@@ -1832,7 +2426,12 @@ pub fn run() {
             cancel_transfer,
             recover_on_startup,
             get_free_space,
-            cancel_play
+            cancel_play,
+            confirm_handoff_cmd,
+            get_cache_summary,
+            get_card_state,
+            get_history_summary,
+            clear_history
         ])
         .run(tauri::generate_context!())
         .expect("erro ao iniciar aplicação Tauri");
@@ -1958,12 +2557,80 @@ mod tests {
 
     #[test]
     fn local_cache_statuses_are_treated_as_stable() {
-        for s in ["ready", "uploading", "local_only", "new_ssd"] {
+        for s in ["ready", "uploading", "local_only", "new_ssd", "handed_off"] {
             assert!(is_local_cache_status(s), "{s} deveria ser local");
         }
         for s in ["cloud", "staging"] {
             assert!(!is_local_cache_status(s), "{s} não deveria ser local");
         }
+    }
+
+    #[test]
+    fn unknown_stability_does_not_block_play() {
+        // Sem duas medições: desconhecido e Jogar liberado; só "instável" bloqueia.
+        assert!(!play_blocked_by_stability(StabilityState::Unknown));
+        assert!(!play_blocked_by_stability(StabilityState::Stable));
+        assert!(play_blocked_by_stability(StabilityState::Unstable));
+
+        let mut e = StabilityEntry {
+            last: None,
+            state: StabilityState::Unknown,
+        };
+        // primeira medição continua desconhecida e não bloqueia
+        assert_eq!(apply_stability(&mut e, Some(snap(50, 2))), StabilityState::Unknown);
+        assert!(!play_blocked_by_stability(e.state));
+        // segunda medição igual libera
+        assert_eq!(apply_stability(&mut e, Some(snap(50, 2))), StabilityState::Stable);
+        assert!(!play_blocked_by_stability(e.state));
+        // medição diferente bloqueia ("Jogar mesmo assim" com confirmação)
+        assert_eq!(apply_stability(&mut e, Some(snap(60, 2))), StabilityState::Unstable);
+        assert!(play_blocked_by_stability(e.state));
+        // estouro de tempo (None) volta para desconhecido e libera
+        assert_eq!(apply_stability(&mut e, None), StabilityState::Unknown);
+        assert!(!play_blocked_by_stability(e.state));
+    }
+
+    #[test]
+    fn oversize_notice_matches_required_text() {
+        let mut config = Config::new("T:\\Jogos".to_string(), "C:\\Cache".to_string());
+        config.cache_policy = CachePolicy::LimitGb { gb: 10 };
+        let gb: u64 = 1024 * 1024 * 1024;
+        let msg = oversize_notice(&config, 25 * gb).expect("jogo maior que o teto deve avisar");
+        assert_eq!(
+            msg,
+            "Este jogo (25.00 GB) é maior que o teto do cache (10 GB). Ele será copiado, aberto e apagado do SSD quando você fechar."
+        );
+        // Cabe no teto: sem aviso.
+        assert!(oversize_notice(&config, 5 * gb).is_none());
+        // Modo "none" usa o mesmo fluxo (avisa que será apagado).
+        config.cache_policy = CachePolicy::None;
+        let msg_none = oversize_notice(&config, 5 * gb).expect("modo none deve avisar");
+        assert!(msg_none.contains("apagado do SSD quando você fechar"), "{msg_none}");
+    }
+
+    #[test]
+    fn cache_usage_counts_partial_copies_and_skips_metadata() {
+        let dir = std::env::temp_dir().join(format!(
+            "cloudstage_app_usage_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("GameA").join("sub")).unwrap();
+        std::fs::create_dir_all(dir.join(".cloudstage")).unwrap();
+        std::fs::write(dir.join("cache_state.json"), b"nao conta").unwrap();
+        std::fs::write(dir.join(".cloudstage").join("gamea.json"), b"nao conta").unwrap();
+        std::fs::write(dir.join("GameA").join("data.bin"), vec![0u8; 1000]).unwrap();
+        std::fs::write(dir.join("GameA").join("sub").join("x.txt"), b"hello").unwrap();
+        std::fs::write(dir.join("GameA").join("big.bin.cstage.part"), vec![0u8; 400]).unwrap();
+        std::fs::write(dir.join("GameB.cstage.part"), vec![0u8; 200]).unwrap();
+
+        // Soma real, incluindo .cstage.part (cópia em andamento), sem metadados internos.
+        assert_eq!(compute_cache_usage(&dir), 1000 + 5 + 400 + 200);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

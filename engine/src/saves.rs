@@ -44,6 +44,8 @@ impl From<io::Error> for SaveError {
 pub struct SyncReport {
     pub copied: u64,
     pub skipped: u64,
+    /// Bytes efetivamente copiados (soma dos arquivos copiados).
+    pub bytes: u64,
     pub conflicts: Vec<String>,
     pub errors: Vec<String>,
 }
@@ -56,6 +58,7 @@ impl SyncReport {
     pub fn merge(&mut self, other: SyncReport) {
         self.copied += other.copied;
         self.skipped += other.skipped;
+        self.bytes += other.bytes;
         self.conflicts.extend(other.conflicts);
         self.errors.extend(other.errors);
     }
@@ -124,7 +127,10 @@ fn walk_sync(
         } else if meta.is_file() {
             let action = sync_one_file(&path, &dst_path, &meta, cancel);
             match action {
-                SyncAction::Copied => report.copied += 1,
+                SyncAction::Copied => {
+                    report.copied += 1;
+                    report.bytes = report.bytes.saturating_add(meta.len());
+                }
                 SyncAction::Skipped => report.skipped += 1,
                 SyncAction::Conflict => report.conflicts.push(rel.to_string_lossy().into_owned()),
                 SyncAction::Error(e) => report.errors.push(e),
@@ -132,6 +138,103 @@ fn walk_sync(
         }
     }
 }
+
+/// Sincroniza apenas os arquivos relativos listados em `rels`, com as mesmas regras do
+/// `sync_newer`: copia os que faltam ou que são mais novos na origem, nunca apaga nada no
+/// destino, nunca sobrescreve um arquivo mais novo (vira conflito) e escreve de forma atômica.
+/// Como os `rels` vêm do manifesto (já sabemos que mudaram no cache), a tolerância de 2 s de
+/// mtime não pula a cópia; só a nuvem mais nova vira conflito.
+pub fn sync_newer_selected(
+    src_root: &Path,
+    dst_root: &Path,
+    rels: &[PathBuf],
+    cancel: &AtomicBool,
+) -> SyncReport {
+    let mut report = SyncReport::default();
+    if !src_root.is_dir() {
+        report.errors.push(format!(
+            "pasta de origem não encontrada: {}",
+            src_root.display()
+        ));
+        return report;
+    }
+    if let Err(e) = fs::create_dir_all(dst_root) {
+        report
+            .errors
+            .push(format!("não consegui criar {}: {}", dst_root.display(), e));
+        return report;
+    }
+    for rel in rels {
+        if cancel.load(Ordering::SeqCst) {
+            report.errors.push("sincronização cancelada".to_string());
+            break;
+        }
+        let src = src_root.join(rel);
+        let meta = match fs::symlink_metadata(&src) {
+            Ok(m) if m.is_file() => m,
+            _ => continue,
+        };
+        let dst = dst_root.join(rel);
+        if let Some(parent) = dst.parent() {
+            if let Err(e) = fs::create_dir_all(parent) {
+                report
+                    .errors
+                    .push(format!("não consegui criar {}: {}", parent.display(), e));
+                continue;
+            }
+        }
+        match sync_one_changed(&src, &dst, &meta, cancel) {
+            SyncAction::Copied => {
+                report.copied += 1;
+                report.bytes = report.bytes.saturating_add(meta.len());
+            }
+            SyncAction::Skipped => report.skipped += 1,
+            SyncAction::Conflict => report
+                .conflicts
+                .push(rel.to_string_lossy().replace('\\', "/")),
+            SyncAction::Error(e) => report.errors.push(e),
+        }
+    }
+    report
+}
+
+/// Envia um arquivo que o manifesto já apontou como novo/alterado no cache.
+///
+/// Mesmas regras do `sync_newer` (nunca sobrescreve arquivo mais novo na nuvem, nunca apaga,
+/// escrita atômica), mas sem a tolerância de 2 s de mtime: o arquivo já veio do manifesto,
+/// então só vira conflito quando a cópia da nuvem é mais nova além da tolerância.
+fn sync_one_changed(
+    src: &Path,
+    dst: &Path,
+    src_meta: &fs::Metadata,
+    cancel: &AtomicBool,
+) -> SyncAction {
+    match fs::metadata(dst) {
+        Err(_) => match copy_file(src, dst, cancel) {
+            Ok(()) => SyncAction::Copied,
+            Err(e) => SyncAction::Error(format!("{}: {}", src.display(), e)),
+        },
+        Ok(dst_meta) => {
+            let sm = src_meta.modified().ok();
+            let dm = dst_meta.modified().ok();
+            let cloud_newer = match (sm, dm) {
+                (Some(sm), Some(dm)) => {
+                    mtime_diff(sm, dm).as_secs() > MTIME_TOLERANCE_SECS && dm > sm
+                }
+                _ => false,
+            };
+            if cloud_newer {
+                SyncAction::Conflict
+            } else {
+                match copy_file(src, dst, cancel) {
+                    Ok(()) => SyncAction::Copied,
+                    Err(e) => SyncAction::Error(format!("{}: {}", src.display(), e)),
+                }
+            }
+        }
+    }
+}
+
 fn sync_one_file(src: &Path, dst: &Path, src_meta: &fs::Metadata, cancel: &AtomicBool) -> SyncAction {
     match fs::metadata(dst) {
         Err(_) => match copy_file(src, dst, cancel) {

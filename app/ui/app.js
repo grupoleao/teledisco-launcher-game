@@ -14,8 +14,11 @@ let lastBytesDone = 0;
 let lastBytesTime = 0;
 let lastProgressPayload = null;
 let stallTimerId = null;
+let copyFirstByteTime = null;
 const saveSyncByGame = new Map();
 const saveDoneTimers = new Map();
+const gameSyncByGame = new Map();
+const gameSyncDoneTimers = new Map();
 const cardTransfers = new Map();
 let lastCacheSummary = null;
 let scanTimerId = null;
@@ -97,7 +100,64 @@ function renderCacheSummary(summary) {
 }
 
 function isLocalCache(status) {
-  return status === "ready" || status === "uploading" || status === "local_only" || status === "new_ssd";
+  return (
+    status === "ready" ||
+    status === "uploading" ||
+    status === "local_only" ||
+    status === "new_ssd" ||
+    status === "handed_off"
+  );
+}
+
+async function refreshCacheSummary() {
+  const invoke = window.__TAURI__?.core?.invoke;
+  if (!invoke) {
+    return;
+  }
+  try {
+    const summary = await invoke("get_cache_summary");
+    if (summary) {
+      renderCacheSummary(summary);
+    }
+  } catch (_) {}
+}
+
+async function refreshCardState(gameId) {
+  const invoke = window.__TAURI__?.core?.invoke;
+  if (!invoke) {
+    return;
+  }
+  try {
+    const res = await invoke("get_card_state", { id: gameId });
+    if (res?.cache_summary) {
+      renderCacheSummary(res.cache_summary);
+    }
+    const game = allGames.find((g) => g.id === gameId);
+    if (game) {
+      let changed = false;
+      if (res?.cache_status) {
+        game.cache_status = res.cache_status;
+        changed = true;
+      }
+      if (res && "estimate" in res) {
+        const next = res.estimate || null;
+        if (game.estimate !== next) {
+          game.estimate = next;
+          changed = true;
+        }
+      }
+      if (res && "last_copy" in res) {
+        const next = res.last_copy || null;
+        if (game.last_copy !== next) {
+          game.last_copy = next;
+          changed = true;
+        }
+      }
+      if (changed) {
+        updateGameCard(gameId);
+      }
+    }
+  } catch (_) {}
 }
 
 function effectiveStability(game) {
@@ -195,7 +255,13 @@ function renderProgressDetails(p) {
     detailsEl.appendChild(waitSpan);
   } else {
     const etaSpan = document.createElement("span");
-    etaSpan.textContent = `Restante: ${formatEta(p.eta_secs)}`;
+    // Até haver 10 s de dados, mostra a faixa estimada pelo histórico; depois, o ETA real.
+    const dataSecs = copyFirstByteTime ? (Date.now() - copyFirstByteTime) / 1000 : 0;
+    if (dataSecs < 10 && p.estimate) {
+      etaSpan.textContent = `Restante: ${p.estimate}`;
+    } else {
+      etaSpan.textContent = `Restante: ${formatEta(p.eta_secs)}`;
+    }
     detailsEl.appendChild(etaSpan);
   }
 }
@@ -205,6 +271,9 @@ function updateProgressUI(p) {
   if (p.bytes_done !== lastBytesDone) {
     lastBytesDone = p.bytes_done;
     lastBytesTime = Date.now();
+  }
+  if (p.bytes_done > 0 && copyFirstByteTime == null) {
+    copyFirstByteTime = Date.now();
   }
   lastProgressPayload = p;
   document.getElementById("progress-fill").style.width = `${pct.toFixed(1)}%`;
@@ -234,6 +303,7 @@ async function startPlay(game, confirmUnstable = false) {
   lastBytesDone = -1;
   lastBytesTime = Date.now();
   lastProgressPayload = null;
+  copyFirstByteTime = null;
   if (stallTimerId) {
     clearInterval(stallTimerId);
   }
@@ -250,6 +320,7 @@ async function startPlay(game, confirmUnstable = false) {
 
   try {
     await invoke("play_game", { id: game.id, folder: game.folder || null });
+    refreshCacheSummary();
   } catch (err) {
     if (stallTimerId) {
       clearInterval(stallTimerId);
@@ -276,6 +347,7 @@ async function preloadGame(game) {
     });
     updateGameCard(game.id);
     await invoke("preload_game_cmd", { id: game.id });
+    refreshCacheSummary();
   } catch (err) {
     cardTransfers.delete(game.id);
     updateGameCard(game.id);
@@ -335,12 +407,15 @@ async function removeFromCache(game) {
   if (!invoke) {
     return;
   }
+  const handedOff = game.cache_status === "handed_off";
   const notInCloud =
     game.cache_status === "new_ssd" ||
     game.cache_status === "uploading" ||
     game.cache_status === "local_only";
 
-  const msg = notInCloud
+  const msg = handedOff
+    ? `Remover "${game.title}" do SSD? Atenção: este jogo foi entregue ao TeleDisco e o envio ainda não foi confirmado. Remova só depois de conferir a aba Transferências do TeleDisco.`
+    : notInCloud
     ? `Remover "${game.title}" do SSD? Atenção: este jogo ainda não está na nuvem e será apagado permanentemente.`
     : `Remover "${game.title}" do cache SSD? Os arquivos na nuvem não serão apagados.`;
 
@@ -357,7 +432,7 @@ async function removeFromCache(game) {
     const res = await invoke("remove_from_cache", {
       id: game.id,
       folder: game.folder || null,
-      force: notInCloud,
+      force: notInCloud || handedOff,
     });
     showBanner(`"${game.title}" removido do SSD.`);
     if (res?.cache_summary) {
@@ -373,6 +448,25 @@ async function removeFromCache(game) {
       }
       updateGameCard(game.id);
     }
+    refreshCacheSummary();
+  } catch (err) {
+    showBanner(String(err), true);
+  }
+}
+
+async function confirmHandoff(game) {
+  const invoke = window.__TAURI__?.core?.invoke;
+  if (!invoke) {
+    return;
+  }
+  try {
+    const res = await invoke("confirm_handoff_cmd", { id: game.id });
+    if (res?.cache_summary) {
+      renderCacheSummary(res.cache_summary);
+    }
+    game.cache_status = res?.cache_status || "ready";
+    updateGameCard(game.id);
+    showBanner(`Envio de "${game.title}" confirmado.`);
   } catch (err) {
     showBanner(String(err), true);
   }
@@ -381,6 +475,9 @@ async function removeFromCache(game) {
 function statusPillInfo(cacheStatus) {
   if (cacheStatus === "ready") {
     return { label: "Pronto no SSD", cls: "ready" };
+  }
+  if (cacheStatus === "handed_off") {
+    return { label: "Entregue ao TeleDisco", cls: "handed_off" };
   }
   if (cacheStatus === "staging") {
     return { label: "Transferindo", cls: "staging" };
@@ -501,6 +598,21 @@ function buildCardElement(game) {
   meta.appendChild(size);
   meta.appendChild(playtime);
   meta.appendChild(exe);
+
+  if (game.estimate) {
+    const estimateSpan = document.createElement("span");
+    estimateSpan.className = "card-estimate";
+    estimateSpan.textContent = `Download estimado: ${game.estimate}`;
+    meta.appendChild(estimateSpan);
+  }
+
+  if (game.last_copy) {
+    const lastCopySpan = document.createElement("span");
+    lastCopySpan.className = "card-last-copy";
+    lastCopySpan.textContent = game.last_copy;
+    meta.appendChild(lastCopySpan);
+  }
+
   info.appendChild(top);
   info.appendChild(meta);
 
@@ -539,6 +651,33 @@ function buildCardElement(game) {
     syncBox.appendChild(header);
     syncBox.appendChild(track);
     info.appendChild(syncBox);
+  }
+
+  const gameSync = gameSyncByGame.get(game.id);
+  if (gameSync) {
+    const gsBox = document.createElement("div");
+    gsBox.className = "card-save-sync";
+    const gsLabel = document.createElement("span");
+    gsLabel.className = gameSync.phase === "done" ? "card-game-sync-done" : "card-save-sync-label";
+    gsLabel.textContent = gameSync.message || "";
+    gsBox.appendChild(gsLabel);
+    if (gameSync.phase === "syncing") {
+      const track = document.createElement("div");
+      track.className = "card-save-track";
+      const fill = document.createElement("div");
+      fill.className = "card-save-fill card-save-indeterminate";
+      fill.style.width = "40%";
+      track.appendChild(fill);
+      gsBox.appendChild(track);
+    }
+    info.appendChild(gsBox);
+  }
+
+  if (game.cache_status === "handed_off") {
+    const handoffNote = document.createElement("div");
+    handoffNote.className = "handoff-note";
+    handoffNote.textContent = "Confira a aba Transferências do TeleDisco";
+    info.appendChild(handoffNote);
   }
 
   const cardTransfer = cardTransfers.get(game.id);
@@ -604,6 +743,16 @@ function buildCardElement(game) {
   playBtn.addEventListener("click", () => startPlay(game, isUnstable));
   actions.appendChild(playBtn);
 
+  if (game.cache_status === "handed_off") {
+    const confirmBtn = document.createElement("button");
+    confirmBtn.type = "button";
+    confirmBtn.className = "btn-secondary";
+    confirmBtn.textContent = "Confirmar envio concluído";
+    confirmBtn.disabled = isPlaying || isThisRunning;
+    confirmBtn.addEventListener("click", () => confirmHandoff(game));
+    actions.appendChild(confirmBtn);
+  }
+
   if (cardTransfer) {
     const cancelTrBtn = document.createElement("button");
     cancelTrBtn.type = "button";
@@ -624,13 +773,8 @@ function buildCardElement(game) {
     preloadBtn.type = "button";
     preloadBtn.className = "btn-secondary";
     preloadBtn.textContent = "Pré-carregar no SSD";
-    if (currentPolicyMode === "none") {
-      preloadBtn.disabled = true;
-      preloadBtn.title =
-        "No modo sem cache o jogo seria apagado em seguida; mude a política nas Configurações";
-    } else {
-      preloadBtn.disabled = isPlaying || waitingUpload;
-    }
+    // O próprio comando recusa com diálogo quando o modo é "none" ou o jogo passa do teto.
+    preloadBtn.disabled = isPlaying || Boolean(cardTransfer);
     preloadBtn.addEventListener("click", () => preloadGame(game));
     actions.appendChild(preloadBtn);
   }
@@ -795,10 +939,48 @@ async function openSettings() {
       errBox.textContent = String(err);
       errBox.classList.remove("hidden");
     }
+    await refreshHistorySummary();
   }
 
   syncPolicyValueVisibility();
   modal.classList.remove("hidden");
+}
+
+async function refreshHistorySummary() {
+  const invoke = window.__TAURI__?.core?.invoke;
+  const el = document.getElementById("settings-history");
+  if (!invoke || !el) {
+    return;
+  }
+  try {
+    const res = await invoke("get_history_summary");
+    el.textContent = res?.label || "";
+  } catch (_) {}
+}
+
+async function clearHistory() {
+  const invoke = window.__TAURI__?.core?.invoke;
+  if (!invoke) {
+    return;
+  }
+  const btn = document.getElementById("clear-history-btn");
+  if (btn) {
+    btn.disabled = true;
+  }
+  try {
+    const res = await invoke("clear_history");
+    const el = document.getElementById("settings-history");
+    if (el && res?.label) {
+      el.textContent = res.label;
+    }
+    showBanner("Histórico de transferências limpo.");
+  } catch (err) {
+    showBanner(String(err), true);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+    }
+  }
 }
 
 function closeSettings() {
@@ -992,6 +1174,7 @@ function setupEvents() {
         game.cache_status = p.cache_status;
       }
       updateGameCard(game.id);
+      refreshCardState(game.id);
     }
     if (p.message) {
       showBanner(p.message, !p.ok && !p.cancelled);
@@ -1015,13 +1198,18 @@ function setupEvents() {
     }
   });
 
-  // Atualiza o espaço livre no disco automaticamente a cada 30 s.
+  // Atualiza o uso do cache e o espaço livre automaticamente a cada 30 s.
   setInterval(async () => {
     const invoke = window.__TAURI__?.core?.invoke;
     if (!invoke) {
       return;
     }
     try {
+      const summary = await invoke("get_cache_summary");
+      if (summary) {
+        renderCacheSummary(summary);
+        return;
+      }
       const free = await invoke("get_free_space");
       if (lastCacheSummary && typeof free === "number") {
         lastCacheSummary.free_bytes = free;
@@ -1029,6 +1217,11 @@ function setupEvents() {
       }
     } catch (_) {}
   }, 30000);
+
+  // O backend pede para abrir as Configurações (botão "Abrir configurações" dos diálogos).
+  listen("open-settings", () => {
+    openSettings();
+  });
 
   listen("play-status", (event) => {
     const payload = event?.payload;
@@ -1038,12 +1231,68 @@ function setupEvents() {
     const gid = payload.game_id || activePlayGameId;
     setPlayBar(payload.phase, payload.message);
 
-    if (payload.phase === "running" || payload.phase === "syncing_saves" || payload.phase === "finished" || payload.phase === "error") {
+    if (
+      payload.phase === "running" ||
+      payload.phase === "syncing_saves" ||
+      payload.phase === "syncing_game" ||
+      payload.phase === "game_synced" ||
+      payload.phase === "finished" ||
+      payload.phase === "error"
+    ) {
       if (stallTimerId) {
         clearInterval(stallTimerId);
         stallTimerId = null;
       }
       lastProgressPayload = null;
+    }
+
+    if (payload.phase === "staging") {
+      if (gid) {
+        const game = allGames.find((item) => item.id === gid);
+        if (game && game.cache_status === "cloud") {
+          game.cache_status = "staging";
+          updateGameCard(gid);
+        }
+      }
+      refreshCacheSummary();
+    }
+
+    if (payload.phase === "syncing_game") {
+      if (gid) {
+        gameSyncByGame.set(gid, {
+          phase: "syncing",
+          message: payload.message || "Enviando alterações...",
+        });
+        updateGameCard(gid);
+      }
+    }
+
+    if (payload.phase === "game_synced") {
+      if (gid) {
+        const oldTimer = gameSyncDoneTimers.get(gid);
+        if (oldTimer) {
+          clearTimeout(oldTimer);
+        }
+        gameSyncByGame.set(gid, {
+          phase: "done",
+          message: payload.message || "Arquivos enviados",
+        });
+        updateGameCard(gid);
+        refreshCardState(gid);
+        const timerId = setTimeout(() => {
+          gameSyncByGame.delete(gid);
+          gameSyncDoneTimers.delete(gid);
+          updateGameCard(gid);
+        }, 5000);
+        gameSyncDoneTimers.set(gid, timerId);
+      }
+    }
+
+    if (payload.phase === "running" && gid) {
+      const running = allGames.find((item) => item.id === gid);
+      if (running && running.cache_status === "staging") {
+        running.cache_status = "ready";
+      }
     }
 
     if (payload.phase === "running") {
@@ -1099,9 +1348,11 @@ function setupEvents() {
           saveSyncByGame.delete(gid);
         }
         updateGameCard(gid);
+        refreshCardState(gid);
       } else if (prevRunning) {
         updateGameCard(prevRunning);
       }
+      refreshCacheSummary();
       setPlayButtonsDisabled(false);
     } else if (payload.phase === "error") {
       const prevRunning = runningGameId || gid;
@@ -1148,6 +1399,10 @@ document.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("pick-cache-btn").addEventListener("click", () => pickFolder("cfg-cache-root"));
   document.getElementById("settings-form").addEventListener("submit", saveSettings);
   document.getElementById("cancel-play-btn").addEventListener("click", cancelPlay);
+  const clearHistoryBtn = document.getElementById("clear-history-btn");
+  if (clearHistoryBtn) {
+    clearHistoryBtn.addEventListener("click", clearHistory);
+  }
 
   setupEvents();
   const showedRecoveryBanner = await recoverOnStartup();

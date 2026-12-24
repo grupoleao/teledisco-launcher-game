@@ -1,6 +1,8 @@
 //! Cache local, stage in e política de limpeza.
 
 use crate::config::{CachePolicy, Config};
+use crate::manifest::write_manifest;
+use crate::perf_log::{PhaseAccum, PhaseTimer};
 use crate::{copy_tree, Index, Options, Progress, Report};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -10,7 +12,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Versão do formato do `cache_state.json`.
 pub const CACHE_STATE_VERSION: u32 = 1;
@@ -27,6 +29,9 @@ pub enum CacheEntryState {
     Ready,
     Uploading,
     LocalOnly,
+    /// Jogo novo já enviado e verificado na nuvem, aguardando o usuário confirmar a entrega
+    /// na aba Transferências do TeleDisco. Nunca entra no `plan_eviction`.
+    HandedOff,
 }
 
 /// Uma entrada no registro do cache.
@@ -40,6 +45,10 @@ pub struct CacheEntry {
     pub staged_at: u64,
     pub in_use: bool,
     pub pending_saves: bool,
+    /// Cópia temporária: o jogo é maior que o teto do cache (ou a política é `none`) e é
+    /// apagado do SSD ao fechar, depois do envio dar certo.
+    #[serde(default)]
+    pub temporary: bool,
 }
 
 /// Registro do cache, salvo em `<cache_root>/cache_state.json`.
@@ -250,8 +259,24 @@ fn is_protected(entry: &CacheEntry, protected_ids: &[String]) -> bool {
         || entry.state == CacheEntryState::Staging
         || entry.state == CacheEntryState::Uploading
         || entry.state == CacheEntryState::LocalOnly
+        || entry.state == CacheEntryState::HandedOff
         || entry.in_use
         || entry.pending_saves
+}
+
+/// Retorna `Some(teto_gb)` quando o jogo não cabe no teto da política `limit_gb`.
+pub fn game_exceeds_cache_cap(config: &Config, size_bytes: u64) -> Option<u64> {
+    match &config.cache_policy {
+        CachePolicy::LimitGb { gb } => {
+            let cap = gb.saturating_mul(1024 * 1024 * 1024);
+            if size_bytes > cap {
+                Some(*gb)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Monta o plano de evicção (lista de ids a apagar) sem tocar no disco.
@@ -437,6 +462,10 @@ pub fn stage_in(
 
     let cache_root = Path::new(&config.cache_root);
     let library_root = Path::new(&config.library_root);
+    // Tempos das gravações de estado somados numa única linha "gravacao_estado".
+    let mut state_log = PhaseAccum::start(cache_root, id, "gravacao_estado");
+
+    let scan_phase = PhaseTimer::start(cache_root, id, "varredura");
     fs::create_dir_all(cache_root).map_err(CacheError::Io)?;
 
     let mut registry = load_cache_state(cache_root)?;
@@ -452,7 +481,9 @@ pub fn stage_in(
         }
         exists
     });
+    let t = Instant::now();
     save_cache_state(cache_root, &registry)?;
+    state_log.add(t.elapsed());
 
     // Item 3: se <cache_root>\<folder> já existe no disco mas não está no registro, recusa sem copiar nem apagar nada.
     if !registry
@@ -469,8 +500,10 @@ pub fn stage_in(
             )));
         }
     }
+    drop(scan_phase);
 
     // Espaço livre no disco do cache (se descobrível).
+    let space_phase = PhaseTimer::start(cache_root, id, "espaco_livre");
     let needed = game.size_bytes.saturating_add(SPACE_SLACK_BYTES);
     if let Some(free) = free_space_bytes(cache_root) {
         if free < needed {
@@ -481,8 +514,12 @@ pub fn stage_in(
             )));
         }
     }
+    drop(space_phase);
 
-    // Plano de evicção.
+    // Plano de evicção. Jogo maior que o teto (ou política `none`) vira cópia temporária:
+    // libera espaço como no modo `none` e é apagado do SSD ao fechar, depois do envio.
+    let plan_phase = PhaseTimer::start(cache_root, id, "plano_limpeza");
+    let mut temporary = matches!(config.cache_policy, CachePolicy::None);
     let mut protected = vec![id.to_string()];
     protected.extend(
         registry
@@ -496,33 +533,60 @@ pub fn stage_in(
                         CacheEntryState::Staging
                             | CacheEntryState::Uploading
                             | CacheEntryState::LocalOnly
+                            | CacheEntryState::HandedOff
                     )
             })
             .map(|e| e.id.clone()),
     );
-    let evict = plan_eviction(
+    let evict = match plan_eviction(
         &registry,
         &config.cache_policy,
         game.size_bytes,
         &protected,
         unix_now(),
-    )?;
+    ) {
+        Ok(plan) => plan,
+        Err(CacheError::JogoMaiorQueOTeto) => {
+            temporary = true;
+            plan_eviction(&registry, &CachePolicy::None, 0, &protected, unix_now())?
+        }
+        Err(e) => return Err(e),
+    };
 
     // Aplica o plano.
     let (removed, eviction_errors) = apply_evictions(cache_root, &mut registry, &evict);
+    let t = Instant::now();
     save_cache_state(cache_root, &registry)?;
+    state_log.add(t.elapsed());
+    drop(plan_phase);
 
-    // Marca staging e grava antes de copiar.
+    // Entrada `handed_off` (entregue ao TeleDisco, aguardando o usuário confirmar) não sai
+    // desse estado por stage_in/preload/play: o jogo é copiado e sincronizado normalmente,
+    // mas continua protegida do plan_eviction e exigindo confirmação para remover do SSD.
+    let was_handed_off = registry
+        .entries
+        .iter()
+        .any(|e| (e.id == id || e.folder == game.folder) && e.state == CacheEntryState::HandedOff);
+
+    // Marca staging (ou mantém handed_off) e grava antes de copiar.
+    let copy_phase = PhaseTimer::start(cache_root, id, "copia");
     let now = unix_now();
     match registry.entries.iter_mut().find(|e| e.id == id) {
         Some(e) => {
             e.folder = game.folder.clone();
             e.size_bytes = game.size_bytes;
-            e.state = CacheEntryState::Staging;
+            e.state = if was_handed_off {
+                CacheEntryState::HandedOff
+            } else {
+                CacheEntryState::Staging
+            };
             e.last_used = now;
             e.staged_at = now;
             e.in_use = false;
             e.pending_saves = false;
+            if !was_handed_off {
+                e.temporary = temporary;
+            }
         }
         None => {
             registry.entries.push(CacheEntry {
@@ -534,10 +598,13 @@ pub fn stage_in(
                 staged_at: now,
                 in_use: false,
                 pending_saves: false,
+                temporary,
             });
         }
     }
+    let t = Instant::now();
     save_cache_state(cache_root, &registry)?;
+    state_log.add(t.elapsed());
 
     // Copia.
     let src = library_root.join(&game.folder);
@@ -548,16 +615,28 @@ pub fn stage_in(
         mtime_tolerance_secs: 2,
     };
     let report = copy_tree(&src, &dst, &opts, cancel, on_progress).map_err(CacheError::Io)?;
+    drop(copy_phase);
 
+    let verify_phase = PhaseTimer::start(cache_root, id, "verificacao");
     let ready = report.failed.is_empty() && !report.cancelled;
     if ready {
         verify_cache_integrity(&src, &dst)?;
         if let Some(e) = registry.entries.iter_mut().find(|e| e.id == id) {
             e.size_bytes = dir_size(&dst);
-            e.state = CacheEntryState::Ready;
+            e.state = if was_handed_off {
+                CacheEntryState::HandedOff
+            } else {
+                CacheEntryState::Ready
+            };
         }
+        let t = Instant::now();
         save_cache_state(cache_root, &registry)?;
+        state_log.add(t.elapsed());
+        // Manifesto da pasta no cache: base para enviar só o que mudar ao fechar o jogo.
+        // Falha aqui não invalida a cópia (o manifesto é regravado no próximo stage_in).
+        let _ = write_manifest(cache_root, id, &dst);
     }
+    drop(verify_phase);
 
     Ok(StageReport {
         id: id.to_string(),
@@ -568,20 +647,56 @@ pub fn stage_in(
         report,
     })
 }
-/// Compara número de arquivos e tamanho de cada arquivo entre `src` e `dst`.
+/// Apaga do cache um jogo marcado como temporário (maior que o teto, ou política `none`).
+///
+/// Só apaga se o envio já deu certo: a entrada precisa estar sem `pending_saves`, sem
+/// `in_use` e fora de `staging`/`uploading`/`local_only`/`handed_off`.
+pub fn remove_temporary(config: &Config, id: &str) -> Result<bool, CacheError> {
+    let cache_root = Path::new(&config.cache_root);
+    fs::create_dir_all(cache_root).map_err(CacheError::Io)?;
+    let mut registry = load_cache_state(cache_root)?;
+    let removable = registry
+        .entries
+        .iter()
+        .find(|e| e.id == id)
+        .map(|e| e.temporary && !is_protected(e, &[]))
+        .unwrap_or(false);
+    if !removable {
+        return Ok(false);
+    }
+    let (removed, _errors) = apply_evictions(cache_root, &mut registry, &[id.to_string()]);
+    save_cache_state(cache_root, &registry)?;
+    Ok(!removed.is_empty())
+}
+
+/// Confirma a entrega de um jogo `handed_off` no TeleDisco: muda o estado para `ready`.
+///
+/// Retorna `true` quando a entrada existia em `handed_off` e foi confirmada.
+pub fn confirm_handoff(cache_root: &Path, id: &str) -> Result<bool, CacheError> {
+    let mut registry = load_cache_state(cache_root)?;
+    let mut changed = false;
+    if let Some(e) = registry.entries.iter_mut().find(|e| e.id == id) {
+        if e.state == CacheEntryState::HandedOff {
+            e.state = CacheEntryState::Ready;
+            changed = true;
+        }
+    }
+    if changed {
+        save_cache_state(cache_root, &registry)?;
+    }
+    Ok(changed)
+}
+
+/// Confere que todo arquivo de `src` existe em `dst` com o mesmo tamanho.
+///
+/// Arquivos a mais no destino são permitidos (o jogo pode criar saves/arquivos dentro da
+/// própria pasta do cache; nada é apagado por causa disso).
 pub fn verify_cache_integrity(src: &Path, dst: &Path) -> Result<(), CacheError> {
     let mut src_files = std::collections::HashMap::new();
     collect_file_sizes(src, src, &mut src_files, false).map_err(CacheError::Io)?;
     let mut dst_files = std::collections::HashMap::new();
     collect_file_sizes(dst, dst, &mut dst_files, true).map_err(CacheError::Io)?;
 
-    if src_files.len() != dst_files.len() {
-        return Err(CacheError::Invalid(format!(
-            "verificação de integridade falhou: número de arquivos diverge (origem: {}, cache: {})",
-            src_files.len(),
-            dst_files.len()
-        )));
-    }
     for (rel, src_size) in &src_files {
         match dst_files.get(rel) {
             None => {
@@ -693,7 +808,10 @@ pub fn list_orphans(cache_root: &Path, registry: &CacheState) -> Result<Vec<Stri
     for entry in fs::read_dir(cache_root).map_err(CacheError::Io)? {
         let entry = entry.map_err(CacheError::Io)?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name == CACHE_STATE_FILE || name == format!("{}.tmp", CACHE_STATE_FILE) {
+        if name == CACHE_STATE_FILE
+            || name == format!("{}.tmp", CACHE_STATE_FILE)
+            || name.starts_with('.')
+        {
             continue;
         }
         if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) && !known.contains(&name) {
@@ -768,6 +886,9 @@ pub fn upload_new_game_with_retry(
 ) -> Result<UploadReport, CacheError> {
     let cache_root = Path::new(&config.cache_root);
     let library_root = Path::new(&config.library_root);
+    // Tempos das gravações de estado somados numa única linha "gravacao_estado".
+    let mut state_log = PhaseAccum::start(cache_root, id, "gravacao_estado");
+    let scan_phase = PhaseTimer::start(cache_root, id, "varredura");
     let src = resolve_cache_path(cache_root, folder)?;
     if !src.is_dir() {
         return Err(CacheError::GameNotFound(format!(
@@ -820,10 +941,14 @@ pub fn upload_new_game_with_retry(
                 staged_at: now,
                 in_use: false,
                 pending_saves: false,
+                temporary: false,
             });
         }
     }
+    let t = Instant::now();
     save_cache_state(cache_root, &registry)?;
+    state_log.add(t.elapsed());
+    drop(scan_phase);
 
     let opts = Options {
         threads: config.threads,
@@ -831,16 +956,23 @@ pub fn upload_new_game_with_retry(
         mtime_tolerance_secs: 2,
     };
 
+    let copy_phase = PhaseTimer::start(cache_root, id, "copia");
     let report = match copy_tree(&src, &dst, &opts, Arc::clone(&cancel), on_progress) {
         Ok(r) => r,
         Err(e) => {
+            let t = Instant::now();
             set_entry_state(cache_root, id, CacheEntryState::LocalOnly)?;
+            state_log.add(t.elapsed());
             return Err(CacheError::Io(e));
         }
     };
+    drop(copy_phase);
 
+    let verify_phase = PhaseTimer::start(cache_root, id, "verificacao");
     if report.cancelled || !report.failed.is_empty() {
+        let t = Instant::now();
         set_entry_state(cache_root, id, CacheEntryState::LocalOnly)?;
+        state_log.add(t.elapsed());
         return Ok(UploadReport {
             id: id.to_string(),
             folder: folder.to_string(),
@@ -871,11 +1003,25 @@ pub fn upload_new_game_with_retry(
     }
 
     if let Some(err) = last_err {
+        let t = Instant::now();
         set_entry_state(cache_root, id, CacheEntryState::LocalOnly)?;
+        state_log.add(t.elapsed());
         return Err(err);
     }
+    drop(verify_phase);
 
-    set_entry_state(cache_root, id, CacheEntryState::Ready)?;
+    // Passou na verificação: fica `handed_off` até o usuário confirmar a entrega no TeleDisco.
+    {
+        let mut registry = load_cache_state(cache_root)?;
+        if let Some(e) = registry.entries.iter_mut().find(|e| e.id == id) {
+            e.state = CacheEntryState::HandedOff;
+            e.pending_saves = false;
+            e.in_use = false;
+        }
+        let t = Instant::now();
+        save_cache_state(cache_root, &registry)?;
+        state_log.add(t.elapsed());
+    }
     Ok(UploadReport {
         id: id.to_string(),
         folder: folder.to_string(),
@@ -911,7 +1057,8 @@ fn set_entry_state(cache_root: &Path, id: &str, new_state: CacheEntryState) -> R
     save_cache_state(cache_root, &registry)
 }
 
-/// Pré-carrega um jogo no SSD (`stage_in`) sem executar, recusando em modo `none`.
+/// Pré-carrega um jogo no SSD (`stage_in`) sem executar, recusando em modo `none` e quando o
+/// jogo é maior que o teto do cache (seria apagado ao fechar).
 pub fn preload_game(
     config: &Config,
     index: &Index,
@@ -924,6 +1071,11 @@ pub fn preload_game(
             "No modo sem cache o jogo seria apagado em seguida; mude a política nas Configurações."
                 .to_string(),
         ));
+    }
+    if let Some(game) = index.games.iter().find(|g| g.id == id) {
+        if game_exceeds_cache_cap(config, game.size_bytes).is_some() {
+            return Err(CacheError::JogoMaiorQueOTeto);
+        }
     }
     stage_in(config, index, id, cancel, on_progress)
 }
@@ -962,6 +1114,7 @@ mod tests {
             staged_at: last_used,
             in_use: false,
             pending_saves: false,
+            temporary: false,
         }
     }
 
@@ -1370,7 +1523,7 @@ mod tests {
     }
 
     #[test]
-    fn upload_new_game_copies_verifies_and_marks_ready() {
+    fn upload_new_game_copies_verifies_and_marks_handed_off() {
         let base = temp_dir("upload_ok");
         let lib = base.join("lib");
         let cache = base.join("cache");
@@ -1394,7 +1547,7 @@ mod tests {
         assert!(lib.join("LocalGame").join("game.exe").is_file());
         assert!(lib.join("LocalGame").join("data.bin").is_file());
         let reg = load_cache_state(&cache).unwrap();
-        assert_eq!(reg.entries[0].state, CacheEntryState::Ready);
+        assert_eq!(reg.entries[0].state, CacheEntryState::HandedOff);
         assert!(reg.entries[0].last_used > 0);
         fs::remove_dir_all(&base).unwrap();
     }
@@ -1521,6 +1674,178 @@ mod tests {
         write_file(&base, "GameA/big.bin.cstage.part", &vec![0u8; 400]);
         write_file(&base, "GameB/other.bin", &vec![0u8; 200]);
         assert_eq!(dir_size(&base), 1000 + 5 + 400 + 200);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn handed_off_never_enters_plan_eviction_and_can_be_confirmed() {
+        let base = temp_dir("handed_off");
+        let cache = base.join("cache");
+        fs::create_dir_all(cache.join("GameH")).unwrap();
+        let mut handed = entry("handed", "GameH", 4 * GB, 50);
+        handed.state = CacheEntryState::HandedOff;
+        let reg = state(vec![handed, entry("other", "Other", 4 * GB, 900)]);
+
+        // Nunca entra no plano, em nenhuma política.
+        let evict_none = plan_eviction(&reg, &CachePolicy::None, 0, &[], 1000).unwrap();
+        assert_eq!(evict_none, vec!["other".to_string()]);
+        let evict_lru = plan_eviction(&reg, &CachePolicy::LimitGb { gb: 8 }, 4 * GB, &[], 1000).unwrap();
+        assert_eq!(evict_lru, vec!["other".to_string()]);
+        let evict_keep = plan_eviction(&reg, &CachePolicy::KeepLast { count: 1 }, 0, &[], 1000).unwrap();
+        assert!(!evict_keep.contains(&"handed".to_string()));
+
+        // O estado sobrevive a reiniciar o app (serializa e volta do disco).
+        save_cache_state(&cache, &reg).unwrap();
+        let reloaded = load_cache_state(&cache).unwrap();
+        assert_eq!(reloaded.entries[0].state, CacheEntryState::HandedOff);
+
+        // Remover sem force é recusado; confirmar volta para ready.
+        let config = Config::new(base.join("lib").display().to_string(), cache.display().to_string());
+        assert!(remove_game(&config, "handed", false).is_err());
+        assert!(confirm_handoff(&cache, "handed").unwrap());
+        let after = load_cache_state(&cache).unwrap();
+        assert_eq!(after.entries[0].state, CacheEntryState::Ready);
+        assert!(!confirm_handoff(&cache, "handed").unwrap());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn stage_in_and_preload_keep_handed_off_state_and_protection() {
+        let base = temp_dir("handed_stage");
+        let lib = base.join("lib");
+        let cache = base.join("cache");
+        write_file(&lib, "GameA/game.exe", b"MZ");
+        write_file(&lib, "GameA/data.bin", b"hello");
+        let index = make_index(&lib, &[("GameA", 7)]);
+        let config = make_config(&lib, &cache);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut cb = |_p: &Progress| {};
+        stage_in(&config, &index, "GameA", cancel, &mut cb).unwrap();
+
+        // Simula o envio verificado: entrada handed_off aguardando confirmação.
+        let mut reg = load_cache_state(&cache).unwrap();
+        reg.entries[0].state = CacheEntryState::HandedOff;
+        save_cache_state(&cache, &reg).unwrap();
+
+        // Pré-carregar (stage_in por dentro) não tira do handed_off.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut cb = |_p: &Progress| {};
+        let rep = preload_game(&config, &index, "GameA", cancel, &mut cb).unwrap();
+        assert!(rep.ready);
+        let reg = load_cache_state(&cache).unwrap();
+        assert_eq!(reg.entries.len(), 1);
+        assert_eq!(reg.entries[0].state, CacheEntryState::HandedOff);
+
+        // stage_in direto também mantém, mesmo recopiando um arquivo alterado.
+        write_file(&lib, "GameA/data.bin", b"hello alterado");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut cb = |_p: &Progress| {};
+        let rep = stage_in(&config, &index, "GameA", cancel, &mut cb).unwrap();
+        assert!(rep.ready);
+        let reg = load_cache_state(&cache).unwrap();
+        assert_eq!(reg.entries.len(), 1);
+        assert_eq!(reg.entries[0].state, CacheEntryState::HandedOff);
+
+        // Continua protegido: fora do plan_eviction e remover exige force.
+        let evict = plan_eviction(&reg, &CachePolicy::None, 0, &[], 1000).unwrap();
+        assert!(
+            !evict.contains(&"GameA".to_string()),
+            "handed_off não pode entrar no plan_eviction: {:?}",
+            evict
+        );
+        let evict_limit = plan_eviction(&reg, &CachePolicy::LimitGb { gb: 0 }, 0, &[], 1000);
+        assert!(
+            evict_limit.is_err()
+                || !evict_limit.unwrap().contains(&"GameA".to_string()),
+            "handed_off não pode entrar no plano limit_gb"
+        );
+        assert!(remove_game(&config, "GameA", false).is_err());
+
+        // Só "Confirmar envio concluído" muda para ready.
+        assert!(confirm_handoff(&cache, "GameA").unwrap());
+        assert_eq!(
+            load_cache_state(&cache).unwrap().entries[0].state,
+            CacheEntryState::Ready
+        );
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn stage_in_game_bigger_than_cap_marks_temporary_and_succeeds() {
+        let base = temp_dir("stage_oversize");
+        let lib = base.join("lib");
+        let cache = base.join("cache");
+        write_file(&lib, "HugeGame/game.exe", b"MZ");
+        write_file(&lib, "HugeGame/data.bin", b"12345");
+        let index = make_index(&lib, &[("HugeGame", GB + 1)]);
+        let mut config = make_config(&lib, &cache);
+        config.cache_policy = CachePolicy::LimitGb { gb: 1 };
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut cb = |_p: &Progress| {};
+        let rep = stage_in(&config, &index, "HugeGame", cancel, &mut cb).unwrap();
+        assert!(rep.ready, "jogo maior que o teto deve ser copiado mesmo assim");
+        assert!(cache.join("HugeGame").join("game.exe").is_file());
+        let reg = load_cache_state(&cache).unwrap();
+        assert_eq!(reg.entries.len(), 1);
+        assert_eq!(reg.entries[0].state, CacheEntryState::Ready);
+        assert!(reg.entries[0].temporary, "entrada deve ficar marcada como temporária");
+        // O manifesto foi gravado no stage_in.
+        assert!(crate::manifest::manifest_path(&cache, "HugeGame").is_file());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stage_in_refuses_when_disk_space_is_insufficient() {
+        let base = temp_dir("stage_nospace");
+        let lib = base.join("lib");
+        let cache = base.join("cache");
+        write_file(&lib, "Giant/game.exe", b"MZ");
+        // 8 TB no índice: espaço livre exigido (tamanho + 1 GB) nunca cabe.
+        let index = make_index(&lib, &[("Giant", 8 * 1024 * GB)]);
+        let config = make_config(&lib, &cache);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut cb = |_p: &Progress| {};
+        let err = stage_in(&config, &index, "Giant", cancel, &mut cb).unwrap_err();
+        assert!(
+            matches!(err, CacheError::NotEnoughSpace(_)),
+            "erro deveria ser espaço insuficiente: {}",
+            err
+        );
+        assert!(!cache.join("Giant").exists());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn remove_temporary_requires_no_pending_and_not_in_use() {
+        let base = temp_dir("remove_temp");
+        let cache = base.join("cache");
+        fs::create_dir_all(cache.join("GameT")).unwrap();
+        let config = Config::new(base.join("lib").display().to_string(), cache.display().to_string());
+
+        let mut temp = entry("temp", "GameT", 10, 100);
+        temp.temporary = true;
+        temp.pending_saves = true;
+        save_cache_state(&cache, &state(vec![temp.clone()])).unwrap();
+        assert!(
+            !remove_temporary(&config, "temp").unwrap(),
+            "com saves pendentes não pode apagar"
+        );
+        assert!(cache.join("GameT").exists());
+
+        temp.pending_saves = false;
+        temp.in_use = true;
+        save_cache_state(&cache, &state(vec![temp.clone()])).unwrap();
+        assert!(!remove_temporary(&config, "temp").unwrap());
+        assert!(cache.join("GameT").exists());
+
+        temp.in_use = false;
+        save_cache_state(&cache, &state(vec![temp])).unwrap();
+        assert!(remove_temporary(&config, "temp").unwrap());
+        assert!(!cache.join("GameT").exists());
+        assert!(load_cache_state(&cache).unwrap().entries.is_empty());
         fs::remove_dir_all(&base).unwrap();
     }
 }

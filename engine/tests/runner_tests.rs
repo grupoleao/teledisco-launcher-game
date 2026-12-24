@@ -3,8 +3,9 @@
 
 use cloudstage_engine::index::INDEX_VERSION;
 use cloudstage_engine::{
-    cloud_saves_root, load_cache_state, play, save_cache_state, scan_library, set_exe_override,
-    stage_in, user_save_label, CachePolicy, Config, Index, Progress,
+    cloud_saves_root, load_cache_state, plan_eviction, play, remove_game, save_cache_state,
+    scan_library, set_exe_override, stage_in, user_save_label, CacheEntryState, CachePolicy, Config,
+    Index, Progress,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -249,5 +250,88 @@ fn user_save_backup_and_restore() {
     let mut cb = |_p: &Progress| {};
     let _ = play(&config, &mut index, "gamea", cancel, &mut cb).unwrap();
     assert!(external.join("slot.dat").exists(), "save do usuário não foi restaurado");
+    fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn oversize_game_runs_and_is_deleted_after_sync() {
+    let base = temp_dir("oversize_run");
+    let lib = base.join("lib");
+    let cache = base.join("cache");
+    install_game(&lib, "wait_secs: 1\n");
+    let mut config = make_config(&lib, &cache);
+    config.cache_policy = CachePolicy::LimitGb { gb: 1 };
+    let (mut index, _) = scan_library(&lib, 4, None).unwrap();
+    // O índice diz que o jogo passa do teto de 1 GB.
+    if let Some(g) = index.games.iter_mut().find(|g| g.id == "gamea") {
+        g.size_bytes = 1024 * 1024 * 1024 + 1;
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut cb = |_p: &Progress| {};
+    let rep = play(&config, &mut index, "gamea", cancel, &mut cb).unwrap();
+    assert!(rep.saves_synced);
+    assert!(
+        rep.temporary_removed,
+        "cópia temporária deveria ser apagada depois do envio"
+    );
+    assert!(
+        !cache.join("GameA").exists(),
+        "jogo maior que o teto deve sair do SSD ao fechar"
+    );
+    assert!(
+        lib.join("GameA").join("marker.txt").exists(),
+        "alterações feitas pelo jogo deveriam ter sido enviadas"
+    );
+    let st = load_cache_state(&cache).unwrap();
+    assert!(st.entries.iter().all(|e| e.id != "gamea"));
+    fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn play_keeps_handed_off_state_and_protection() {
+    let base = temp_dir("handed_play");
+    let lib = base.join("lib");
+    let cache = base.join("cache");
+    install_game(&lib, "wait_secs: 1\n");
+    let config = make_config(&lib, &cache);
+    let (mut index, _) = scan_library(&lib, 4, None).unwrap();
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut cb = |_p: &Progress| {};
+    stage_in(&config, &index, "gamea", Arc::clone(&cancel), &mut cb).unwrap();
+
+    // Simula o envio verificado: entrada handed_off aguardando confirmação.
+    let mut st = load_cache_state(&cache).unwrap();
+    st.entries
+        .iter_mut()
+        .find(|e| e.id == "gamea")
+        .unwrap()
+        .state = CacheEntryState::HandedOff;
+    save_cache_state(&cache, &st).unwrap();
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut cb = |_p: &Progress| {};
+    let rep = play(&config, &mut index, "gamea", cancel, &mut cb).unwrap();
+    assert!(rep.saves_synced);
+
+    // Abrir o jogo (stage_in + play) não tira a entrada do handed_off.
+    let after = load_cache_state(&cache).unwrap();
+    let entry = after.entries.iter().find(|e| e.id == "gamea").unwrap();
+    assert_eq!(
+        entry.state,
+        CacheEntryState::HandedOff,
+        "play não pode tirar a entrada do handed_off"
+    );
+    assert!(!entry.in_use);
+    assert!(!entry.pending_saves);
+
+    // Continua protegida: fora do plan_eviction e remover exige confirmação (force).
+    let evict = plan_eviction(&after, &CachePolicy::None, 0, &[], 0).unwrap();
+    assert!(
+        !evict.contains(&"gamea".to_string()),
+        "handed_off não pode entrar no plan_eviction: {:?}",
+        evict
+    );
+    assert!(remove_game(&config, "gamea", false).is_err());
     fs::remove_dir_all(&base).unwrap();
 }

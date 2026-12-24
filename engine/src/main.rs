@@ -8,11 +8,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use cloudstage_engine::{
-    copy_tree, enforce_policy, free_space_bytes, list_orphans, load_cache_state, load_config,
-    load_index, play, remove_game, save_config, save_index, scan_library, set_exe_override,
-    stage_in, sync_all_saves, unix_now, validate_config, validate_user_save_path, CacheEntryState,
-    CachePolicy, Config, Options, Progress, Report, DEFAULT_MTIME_TOLERANCE_SECS, DEFAULT_THREADS,
-    MAX_THREADS, MIN_THREADS,
+    copy_tree, enforce_policy, free_space_bytes, history_path, list_orphans, load_cache_state,
+    load_config, load_index, play, record_copy, remove_game, save_config, save_index, scan_library,
+    set_exe_override, stage_in, sync_all_saves, unix_now, validate_config, validate_user_save_path,
+    CacheEntryState, CachePolicy, Config, CopyKind, CopyRecord, Options, Progress, Report,
+    DEFAULT_MTIME_TOLERANCE_SECS, DEFAULT_THREADS, MAX_THREADS, MIN_THREADS,
 };
 
 enum Cmd {
@@ -1066,6 +1066,19 @@ fn cmd_stage(id: &str, index_path: &Path, config_path: &Path) {
                 rep.report.copied_files,
                 human_bytes(rep.report.copied_bytes)
             );
+            // Histórico de transferências (ao lado do config.json).
+            let _ = record_copy(
+                &history_path(config_path.parent().unwrap_or(Path::new("."))),
+                &CopyRecord {
+                    kind: CopyKind::Stage,
+                    id: id.to_string(),
+                    bytes: rep.report.copied_bytes,
+                    wait_secs: rep.report.first_byte_secs,
+                    copy_secs: rep.report.copy_secs,
+                    cancelled: rep.report.cancelled,
+                    failed: !rep.report.failed.is_empty(),
+                },
+            );
             println!("Pulados:  {}", rep.report.skipped_files);
             println!("Falhas:   {}", rep.report.failed.len());
             for f in &rep.report.failed {
@@ -1134,6 +1147,19 @@ fn cmd_play(id: &str, index_path: &Path, config_path: &Path) {
                 eprintln!("aviso: não consegui salvar o índice: {}", e);
             }
             println!("Fechado. Tempo desta sessão: {}", humanize_duration(rep.playtime_secs));
+            // Histórico de transferências (ao lado do config.json).
+            let _ = record_copy(
+                &history_path(config_path.parent().unwrap_or(Path::new("."))),
+                &CopyRecord {
+                    kind: CopyKind::Stage,
+                    id: id.to_string(),
+                    bytes: rep.stage_copy.bytes,
+                    wait_secs: rep.stage_copy.wait_secs,
+                    copy_secs: rep.stage_copy.copy_secs,
+                    cancelled: rep.stage_copy.cancelled,
+                    failed: rep.stage_copy.failed,
+                },
+            );
             let total = index
                 .games
                 .iter()
@@ -1287,6 +1313,7 @@ fn cmd_cache_status(config_path: &Path) {
                 CacheEntryState::Ready => "ready",
                 CacheEntryState::Uploading => "uploading",
                 CacheEntryState::LocalOnly => "local_only",
+                CacheEntryState::HandedOff => "handed_off",
             };
             println!(
                 "{:<24} | {:>8.2} | {:<8} | {:<6} | {}",
