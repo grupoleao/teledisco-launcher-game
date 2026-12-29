@@ -16,6 +16,16 @@ pub const DEFAULT_BUFFER_MB: usize = 4;
 pub const DEFAULT_LIMIT_GB: u64 = 80;
 /// Subpasta padrão criada quando o usuário escolhe a raiz de um disco como cache.
 pub const DEFAULT_CACHE_SUBDIR: &str = "CloudStageCache";
+/// Envio paralelo padrão via WebDAV (1 a 4).
+pub const DEFAULT_UPLOAD_PARALLEL: usize = 2;
+
+fn default_upload_parallel() -> usize {
+    DEFAULT_UPLOAD_PARALLEL
+}
+
+fn default_true() -> bool {
+    true
+}
 
 /// Se `raw` for a raiz de um disco (ex.: `D:\`), acrescenta `CloudStageCache`.
 pub fn normalize_cache_root(raw: &str) -> String {
@@ -57,6 +67,13 @@ pub struct Config {
     pub cache_policy: CachePolicy,
     #[serde(default)]
     pub auto_upload_new: bool,
+    #[serde(default = "default_upload_parallel")]
+    pub upload_parallel: usize,
+    #[serde(default = "default_true")]
+    pub prevent_sleep_during_upload: bool,
+    /// Apaga a cópia local automaticamente depois de uma conferência completa 100% idêntica.
+    #[serde(default)]
+    pub auto_delete_after_verify: bool,
 }
 
 impl Config {
@@ -70,6 +87,9 @@ impl Config {
             buffer_mb: DEFAULT_BUFFER_MB,
             cache_policy: CachePolicy::default(),
             auto_upload_new: false,
+            upload_parallel: DEFAULT_UPLOAD_PARALLEL,
+            prevent_sleep_during_upload: true,
+            auto_delete_after_verify: false,
         }
     }
 }
@@ -139,6 +159,11 @@ pub fn save_config(path: &Path, config: &Config) -> Result<(), ConfigError> {
 pub fn validate_config(config: &Config) -> Result<(), ConfigError> {
     if config.threads < 1 || config.threads > 16 {
         return Err(ConfigError::Invalid("threads deve estar entre 1 e 16".to_string()));
+    }
+    if config.upload_parallel < 1 || config.upload_parallel > 4 {
+        return Err(ConfigError::Invalid(
+            "upload_parallel deve estar entre 1 e 4".to_string(),
+        ));
     }
     if config.buffer_mb < 1 {
         return Err(ConfigError::Invalid("buffer_mb deve ser pelo menos 1".to_string()));

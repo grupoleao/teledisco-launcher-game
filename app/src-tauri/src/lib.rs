@@ -1,21 +1,29 @@
 use cloudstage_engine::cache::{
     confirm_handoff, enforce_policy, free_space_bytes, game_exceeds_cache_cap,
-    list_unregistered_cache_folders, load_cache_state, preload_game, remove_game,
-    resolve_cache_path, upload_new_game, CacheEntryState, CacheState, CACHE_STATE_FILE,
+    list_unregistered_cache_folders, load_cache_state, mark_interrupted_uploads_local_only,
+    preload_game, remove_game, resolve_cache_path, upload_new_game_http, CacheEntryState,
+    CacheState, CACHE_STATE_FILE,
+};
+use cloudstage_engine::cloud_http::{
+    plan_send_game, send_game, CloudHttpClient, SendOptions, SendProgress,
 };
 use cloudstage_engine::manifest::MANIFEST_DIR;
-use cloudstage_engine::perf_log::LOG_FILE as PERF_LOG_FILE;
+use cloudstage_engine::perf_log::{log_verify_counts, LOG_FILE as PERF_LOG_FILE};
+use cloudstage_engine::verify::{
+    delete_verified_copy, verify_game as engine_verify_game,
+    verify_game_files as engine_verify_game_files, VerifyProgress, VerifyReport, VerifyStatus,
+};
 use cloudstage_engine::{
     drive_label, estimate_text, history_path, history_summary, last_copy_text, load_history,
     record_copy, save_history, settings_text, CopyKind, CopyRecord, TransferHistory,
 };
 use cloudstage_engine::config::{
     load_config, normalize_cache_root, save_config, validate_config, CachePolicy, Config,
-    CONFIG_VERSION, DEFAULT_BUFFER_MB, DEFAULT_LIMIT_GB, DEFAULT_THREADS,
+    CONFIG_VERSION, DEFAULT_BUFFER_MB, DEFAULT_LIMIT_GB, DEFAULT_THREADS, DEFAULT_UPLOAD_PARALLEL,
 };
 use cloudstage_engine::index::{load_index, save_index, Index, INDEX_VERSION};
 use cloudstage_engine::runner::{
-    is_exe_running, play_local_only, play_with_events, recover_cache_entries, PlayPhase,
+    is_exe_running, play_local_only, play_with_events_http, recover_cache_entries_http, PlayPhase,
 };
 use cloudstage_engine::scanner::{
     make_unique_id, measure_game_folder, scan_library_with_progress, scan_single_game,
@@ -55,6 +63,8 @@ pub struct GameCard {
     pub estimate: Option<String>,
     /// "Última cópia: 4m51s, 4,5 MB/s" quando há cópia no histórico.
     pub last_copy: Option<String>,
+    /// Caminho local da cópia no SSD (quando existe); usado para conferir/apagar a cópia.
+    pub local_path: Option<String>,
 }
 
 /// Resultado do comando `remove_from_cache` (atualiza o card sem recarregar a biblioteca).
@@ -96,6 +106,14 @@ pub struct LibraryResponse {
     pub policy_mode: String,
 }
 
+fn default_upload_parallel() -> usize {
+    DEFAULT_UPLOAD_PARALLEL
+}
+
+fn default_true() -> bool {
+    true
+}
+
 /// DTO de configuração exposto para a UI.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfigDto {
@@ -106,6 +124,100 @@ pub struct ConfigDto {
     pub policy_value: u64,
     #[serde(default)]
     pub auto_upload_new: bool,
+    #[serde(default = "default_upload_parallel")]
+    pub upload_parallel: usize,
+    #[serde(default = "default_true")]
+    pub prevent_sleep_during_upload: bool,
+    #[serde(default)]
+    pub auto_delete_after_verify: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WebDavStatusDto {
+    pub active: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExternalPlanDto {
+    pub cloud_exists: bool,
+    pub ok_count: usize,
+    pub missing_count: usize,
+    pub different_count: usize,
+    pub bytes_to_send: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VerifyProgressPayload {
+    pub game_id: Option<String>,
+    pub game_name: String,
+    pub files_done: u64,
+    pub files_total: u64,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub mb_per_s: f64,
+    pub current_file: Option<String>,
+    pub percent: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VerifyFinishedPayload {
+    pub game_id: Option<String>,
+    pub game_name: String,
+    pub cancelled: bool,
+    pub complete: bool,
+    pub identical: usize,
+    pub different: usize,
+    pub errors: usize,
+    pub total_files: usize,
+    pub total_bytes: u64,
+    pub all_identical: bool,
+    pub different_rels: Vec<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DeleteCopyDto {
+    pub deleted: usize,
+    pub kept: usize,
+    pub deleted_bytes: u64,
+    pub removed_dirs: usize,
+    pub skipped_links: Vec<String>,
+    pub kept_reasons: Vec<String>,
+    pub message: String,
+    pub cache_removed: bool,
+    pub gone: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExternalProgressPayload {
+    pub game_name: String,
+    pub percent: f64,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub files_done: u64,
+    pub files_total: u64,
+    pub current_file: Option<String>,
+    pub waiting_teledisco: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExternalFailureDto {
+    pub path: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExternalFinishedPayload {
+    pub game_name: String,
+    pub ok: bool,
+    pub cancelled: bool,
+    pub paused_waiting_teledisco: bool,
+    pub sent: usize,
+    pub skipped: usize,
+    pub failed: Vec<ExternalFailureDto>,
+    pub mismatched: Vec<String>,
+    pub message: String,
 }
 
 /// Resultado da varredura da biblioteca.
@@ -270,6 +382,14 @@ fn apply_stability(entry: &mut StabilityEntry, measured: Option<FolderSnapshot>)
     }
 }
 
+/// Resultado de conferência mantido apenas em memória (nunca gravado em disco).
+#[derive(Clone)]
+struct StoredVerification {
+    origem: PathBuf,
+    pasta_na_nuvem: String,
+    report: VerifyReport,
+}
+
 /// Estado compartilhado para controlar execução única, scan, estabilidade e transferências.
 pub struct PlayState {
     running: Arc<AtomicBool>,
@@ -281,6 +401,9 @@ pub struct PlayState {
     transfer: Arc<Mutex<Option<ActiveTransfer>>>,
     stability: Arc<Mutex<HashMap<String, StabilityEntry>>>,
     stability_worker_started: AtomicBool,
+    verifications: Arc<Mutex<HashMap<String, StoredVerification>>>,
+    verify_cancel: Arc<Mutex<Arc<AtomicBool>>>,
+    verify_running: Arc<AtomicBool>,
 }
 
 impl Default for PlayState {
@@ -295,6 +418,9 @@ impl Default for PlayState {
             transfer: Arc::new(Mutex::new(None)),
             stability: Arc::new(Mutex::new(HashMap::new())),
             stability_worker_started: AtomicBool::new(false),
+            verifications: Arc::new(Mutex::new(HashMap::new())),
+            verify_cancel: Arc::new(Mutex::new(Arc::new(AtomicBool::new(false)))),
+            verify_running: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -807,6 +933,16 @@ fn list_games(app: tauri::AppHandle, state: tauri::State<'_, PlayState>) -> Resu
                 None
             };
             let last_copy = last_copy_text(&transfer_history, &g.id);
+            let local_path = if cache_status != "cloud" {
+                loaded_cfg.as_ref().map(|c| {
+                    Path::new(&c.cache_root)
+                        .join(&g.folder)
+                        .to_string_lossy()
+                        .into_owned()
+                })
+            } else {
+                None
+            };
 
             games.push(GameCard {
                 id: g.id,
@@ -821,6 +957,7 @@ fn list_games(app: tauri::AppHandle, state: tauri::State<'_, PlayState>) -> Resu
                 play_blocked,
                 estimate,
                 last_copy,
+                local_path,
             });
         }
     }
@@ -850,6 +987,8 @@ fn list_games(app: tauri::AppHandle, state: tauri::State<'_, PlayState>) -> Resu
                     .unwrap_or(entry.size_bytes);
                 let exe = scanned.and_then(|s| s.exe_auto);
                 let is_running = running_game_id.as_deref() == Some(entry.id.as_str());
+                let local_path =
+                    Some(cache_root.join(&entry.folder).to_string_lossy().into_owned());
                 games.push(GameCard {
                     id: entry.id.clone(),
                     folder: entry.folder.clone(),
@@ -863,6 +1002,7 @@ fn list_games(app: tauri::AppHandle, state: tauri::State<'_, PlayState>) -> Resu
                     play_blocked: false,
                     estimate: None,
                     last_copy: last_copy_text(&transfer_history, &entry.id),
+                    local_path,
                 });
             }
         }
@@ -876,6 +1016,8 @@ fn list_games(app: tauri::AppHandle, state: tauri::State<'_, PlayState>) -> Resu
                 if let Ok(scanned) = scan_single_game(cache_root, &folder) {
                     let local_id = format!("local:{}", folder);
                     let is_running = running_game_id.as_deref() == Some(local_id.as_str());
+                    let local_path =
+                        Some(cache_root.join(&scanned.folder).to_string_lossy().into_owned());
                     games.push(GameCard {
                         id: local_id.clone(),
                         folder: scanned.folder,
@@ -889,6 +1031,7 @@ fn list_games(app: tauri::AppHandle, state: tauri::State<'_, PlayState>) -> Resu
                         play_blocked: false,
                         estimate: None,
                         last_copy: last_copy_text(&transfer_history, &local_id),
+                        local_path,
                     });
                 }
             }
@@ -942,6 +1085,9 @@ fn get_config() -> Result<Option<ConfigDto>, String> {
         policy_mode,
         policy_value,
         auto_upload_new: cfg.auto_upload_new,
+        upload_parallel: cfg.upload_parallel,
+        prevent_sleep_during_upload: cfg.prevent_sleep_during_upload,
+        auto_delete_after_verify: cfg.auto_delete_after_verify,
     }))
 }
 
@@ -976,6 +1122,9 @@ fn build_config_from_dto(cfg: &ConfigDto, config_path: &Path) -> Result<(Config,
         buffer_mb: existing_buffer,
         cache_policy,
         auto_upload_new: cfg.auto_upload_new,
+        upload_parallel: cfg.upload_parallel,
+        prevent_sleep_during_upload: cfg.prevent_sleep_during_upload,
+        auto_delete_after_verify: cfg.auto_delete_after_verify,
     };
     Ok((config, effective_cache))
 }
@@ -1238,6 +1387,8 @@ fn spawn_upload_worker(
     folder: String,
     title: String,
     cancel: Arc<AtomicBool>,
+    confirm_replace: bool,
+    only_rels: Option<Vec<PathBuf>>,
     transfer_guard: TransferGuard,
 ) {
     std::thread::spawn(move || {
@@ -1247,7 +1398,7 @@ fn spawn_upload_worker(
         let id_cb = target_id.clone();
         let orig_cb = orig_id.clone();
 
-        let mut on_progress = move |p: &Progress| {
+        let mut on_progress = move |p: &SendProgress| {
             let _ = app_cb.emit(
                 "transfer-progress",
                 TransferProgressPayload {
@@ -1257,14 +1408,24 @@ fn spawn_upload_worker(
                     percent: p.percent,
                     files_done: p.files_done,
                     files_total: p.files_total,
-                    mb_per_s: p.mb_per_s,
+                    mb_per_s: 0.0,
                 },
             );
         };
 
-        let res = upload_new_game(&config, &target_id, &folder, Arc::clone(&cancel), &mut on_progress);
+        let client = CloudHttpClient::new();
+        let res = upload_new_game_http(
+            &client,
+            &config,
+            &target_id,
+            &folder,
+            confirm_replace,
+            only_rels,
+            Arc::clone(&cancel),
+            &mut on_progress,
+        );
         match res {
-            Ok(rep) if rep.completed => {
+            Ok(rep) if rep.verified && !rep.cancelled && rep.failed.is_empty() && !rep.paused_waiting_teledisco => {
                 let mut index = load_or_empty_index(&index_path, &config.library_root);
                 let scan_res = upsert_scanned_game(
                     &mut index,
@@ -1277,17 +1438,6 @@ fn spawn_upload_worker(
                     final_id = game.id;
                     let _ = save_index(&index_path, &index);
                 }
-                // Histórico: envio concluído (só grava se passar nas regras do engine).
-                record_transfer(
-                    &config_path,
-                    CopyKind::Upload,
-                    &final_id,
-                    rep.report.copied_bytes,
-                    rep.report.first_byte_secs,
-                    rep.report.copy_secs,
-                    rep.report.cancelled,
-                    !rep.report.failed.is_empty(),
-                );
                 let _ = enforce_policy(&config, &[]);
                 let (_, cache_summary) = build_cache_info(&config_path);
                 let _ = app.emit(
@@ -1298,10 +1448,10 @@ fn spawn_upload_worker(
                         kind: "upload".to_string(),
                         ok: true,
                         cancelled: false,
-                        cache_status: Some("handed_off".to_string()),
+                        cache_status: Some("ready".to_string()),
                         message: Some(format!(
-                            "\"{}\" enviado para a nuvem. Confira a aba Transferências do TeleDisco.",
-                            title
+                            "\"{}\" enviado e verificado na nuvem ({} enviado(s), {} pulado(s)).",
+                            title, rep.sent, rep.skipped
                         )),
                         cache_summary,
                     },
@@ -1309,6 +1459,26 @@ fn spawn_upload_worker(
             }
             Ok(rep) => {
                 let (_, cache_summary) = build_cache_info(&config_path);
+                let msg = if rep.paused_waiting_teledisco {
+                    "Aguardando o TeleDisco: servidor WebDAV indisponível.".to_string()
+                } else if rep.cancelled {
+                    format!("Envio de \"{}\" cancelado (mantido só no SSD).", title)
+                } else if !rep.mismatched.is_empty() {
+                    format!(
+                        "Verificação final de \"{}\" encontrou diferenças: {}",
+                        title,
+                        rep.mismatched.join(", ")
+                    )
+                } else if !rep.failed.is_empty() {
+                    format!(
+                        "Falha em {} arquivo(s) de \"{}\": {}",
+                        rep.failed.len(),
+                        title,
+                        rep.failed[0].message
+                    )
+                } else {
+                    format!("Falha no envio de \"{}\" (mantido só no SSD).", title)
+                };
                 let _ = app.emit(
                     "transfer-finished",
                     TransferFinishedPayload {
@@ -1318,11 +1488,7 @@ fn spawn_upload_worker(
                         ok: false,
                         cancelled: rep.cancelled,
                         cache_status: Some("local_only".to_string()),
-                        message: Some(if rep.cancelled {
-                            format!("Envio de \"{}\" cancelado (mantido só no SSD).", title)
-                        } else {
-                            format!("Falha no envio de \"{}\" (mantido só no SSD).", title)
-                        }),
+                        message: Some(msg),
                         cache_summary,
                     },
                 );
@@ -1514,6 +1680,8 @@ fn begin_play(
                             game_folder,
                             game_title,
                             upload_cancel,
+                            true,
+                            None,
                             tguard,
                         );
                     }
@@ -1659,7 +1827,9 @@ fn begin_play(
             }
         };
 
-        let result = play_with_events(
+        let http_client = CloudHttpClient::new();
+        let result = play_with_events_http(
+            &http_client,
             &config,
             &mut index,
             &id,
@@ -2198,6 +2368,8 @@ fn upload_new_game_cmd(
     state: tauri::State<'_, PlayState>,
     id: String,
     folder: String,
+    confirm_replace: Option<bool>,
+    only_rels: Option<Vec<String>>,
 ) -> Result<(), String> {
     let base_dir = resolve_base_dir()?;
     let config_path = base_dir.join("config.json");
@@ -2237,6 +2409,8 @@ fn upload_new_game_cmd(
         folder,
         title,
         cancel,
+        confirm_replace.unwrap_or(true),
+        only_rels.map(|v| v.into_iter().map(PathBuf::from).collect()),
         transfer_guard,
     );
 
@@ -2284,9 +2458,12 @@ async fn recover_on_startup(
         }
 
         let config = load_config(&config_path).map_err(|e| e.to_string())?;
+        let _ = mark_interrupted_uploads_local_only(Path::new(&config.cache_root));
         let index = load_index(&index_path).map_err(|e| e.to_string())?;
         let cancel = AtomicBool::new(false);
-        let rep = recover_cache_entries(&config, &index, &cancel).map_err(|e| e.to_string())?;
+        let http_client = CloudHttpClient::new();
+        let rep = recover_cache_entries_http(&http_client, &config, &index, &cancel)
+            .map_err(|e| e.to_string())?;
 
         if let Some(first_running) = rep.still_running.first().cloned() {
             running_flag.store(true, Ordering::SeqCst);
@@ -2315,7 +2492,13 @@ async fn recover_on_startup(
                             std::thread::sleep(Duration::from_secs(2));
                         }
                         let cancel_w = AtomicBool::new(false);
-                        let rec = recover_cache_entries(&cfg_watch, &idx_watch, &cancel_w);
+                        let http_watch = CloudHttpClient::new();
+                        let rec = recover_cache_entries_http(
+                            &http_watch,
+                            &cfg_watch,
+                            &idx_watch,
+                            &cancel_w,
+                        );
                         if let Ok(mut guard) = rgid.lock() {
                             *guard = None;
                         }
@@ -2382,6 +2565,662 @@ fn cancel_play(state: tauri::State<'_, PlayState>) -> Result<bool, String> {
     Ok(true)
 }
 
+fn norm_ci_parts(p: &Path) -> Vec<String> {
+    let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    abs.components()
+        .filter_map(|c| match c {
+            std::path::Component::CurDir => None,
+            std::path::Component::RootDir => Some("/".to_string()),
+            std::path::Component::Prefix(pref) => {
+                let raw = pref.as_os_str().to_string_lossy();
+                let stripped = raw
+                    .strip_prefix(r"\\?\UNC\")
+                    .map(|r| format!(r"\\{}", r))
+                    .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_string))
+                    .unwrap_or_else(|| raw.into_owned());
+                Some(stripped.to_lowercase())
+            }
+            _ => Some(c.as_os_str().to_string_lossy().to_lowercase()),
+        })
+        .collect()
+}
+
+fn validate_external_source_dir(
+    origem: &Path,
+    library_root: &Path,
+    cache_root: &Path,
+) -> Result<(), String> {
+    if !std::fs::metadata(origem).map(|m| m.is_dir()).unwrap_or(false) {
+        return Err("Pasta de origem inválida ou não encontrada.".to_string());
+    }
+    if !origem
+        .components()
+        .any(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err("A pasta de origem não pode ser a raiz de um disco.".to_string());
+    }
+    let src_p = norm_ci_parts(origem);
+    let lib_p = norm_ci_parts(library_root);
+    let cache_p = norm_ci_parts(cache_root);
+
+    if src_p == lib_p {
+        return Err("A pasta de origem não pode ser o próprio library_root.".to_string());
+    }
+    if src_p == cache_p {
+        return Err("A pasta de origem não pode ser o próprio cache_root.".to_string());
+    }
+    if lib_p.starts_with(&src_p) {
+        return Err("A pasta de origem não pode conter o library_root.".to_string());
+    }
+    if cache_p.starts_with(&src_p) {
+        return Err("A pasta de origem não pode conter o cache_root.".to_string());
+    }
+    Ok(())
+}
+
+fn validate_cloud_folder_name(name: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+    {
+        return Err("Nome do jogo na nuvem inválido.".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Verifica se o servidor WebDAV local do TeleDisco está ativo.
+#[tauri::command]
+async fn check_webdav_status() -> Result<WebDavStatusDto, String> {
+    let base_dir = resolve_base_dir()?;
+    let config_path = base_dir.join("config.json");
+    tauri::async_runtime::spawn_blocking(move || {
+        let client = CloudHttpClient::new();
+        let res = if config_path.is_file() {
+            match load_config(&config_path) {
+                Ok(cfg) => client.check_library_available(Path::new(&cfg.library_root)),
+                Err(e) => Err(e.to_string()),
+            }
+        } else {
+            client.propfind_depth0("/").and_then(|ok| {
+                if ok {
+                    Ok(())
+                } else {
+                    Err("raiz WebDAV não encontrada".to_string())
+                }
+            })
+        };
+        match res {
+            Ok(()) => Ok(WebDavStatusDto {
+                active: true,
+                message: "Ativo".to_string(),
+            }),
+            Err(_) => Ok(WebDavStatusDto {
+                active: false,
+                message: "Indisponível: abra e monte o TeleDisco".to_string(),
+            }),
+        }
+    })
+    .await
+    .map_err(|e| format!("Falha ao verificar TeleDisco: {}", e))?
+}
+
+/// Calcula o plano de envio de uma pasta externa para a nuvem (sem memorizar a origem).
+#[tauri::command]
+async fn plan_external_upload(
+    origem: String,
+    nome_na_nuvem: String,
+) -> Result<ExternalPlanDto, String> {
+    let base_dir = resolve_base_dir()?;
+    let config_path = base_dir.join("config.json");
+    let config = load_config(&config_path).map_err(|e| e.to_string())?;
+    let cloud_name = validate_cloud_folder_name(&nome_na_nuvem)?;
+    let src_path = PathBuf::from(origem.trim());
+    validate_external_source_dir(
+        &src_path,
+        Path::new(&config.library_root),
+        Path::new(&config.cache_root),
+    )?;
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let client = CloudHttpClient::new();
+        let plan = plan_send_game(
+            &client,
+            &src_path,
+            Path::new(&config.library_root),
+            &cloud_name,
+        )?;
+        Ok(ExternalPlanDto {
+            cloud_exists: plan.cloud_exists,
+            ok_count: plan.ok_count,
+            missing_count: plan.missing_count,
+            different_count: plan.different_count,
+            bytes_to_send: plan.bytes_to_send,
+        })
+    })
+    .await
+    .map_err(|e| format!("Falha interna ao planejar envio: {}", e))?
+}
+
+/// Envia uma pasta externa escolhida pelo usuário para a nuvem via WebDAV (origem só em memória).
+#[tauri::command]
+fn send_external_folder(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, PlayState>,
+    origem: String,
+    nome_na_nuvem: String,
+    confirm_replace: bool,
+    only_rels: Option<Vec<String>>,
+) -> Result<(), String> {
+    let base_dir = resolve_base_dir()?;
+    let config_path = base_dir.join("config.json");
+    let config = load_config(&config_path).map_err(|e| e.to_string())?;
+    let cloud_name = validate_cloud_folder_name(&nome_na_nuvem)?;
+    let src_path = PathBuf::from(origem.trim());
+    validate_external_source_dir(
+        &src_path,
+        Path::new(&config.library_root),
+        Path::new(&config.cache_root),
+    )?;
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let transfer_guard = try_begin_transfer(
+        &state.transfer,
+        &format!("ext:{}", cloud_name),
+        &cloud_name,
+        &cloud_name,
+        TransferKind::Upload,
+        Arc::clone(&cancel),
+    )?;
+    let transfer_slot = Arc::clone(&state.transfer);
+
+    std::thread::spawn(move || {
+        let _guard = transfer_guard;
+        let _ = &transfer_slot;
+        let client = CloudHttpClient::new();
+        let opts = SendOptions {
+            upload_parallel: config.upload_parallel,
+            confirm_replace,
+            prevent_sleep: config.prevent_sleep_during_upload,
+            cache_root_for_log: Some(PathBuf::from(&config.cache_root)),
+            game_id_for_log: cloud_name.clone(),
+            only_rels: only_rels.map(|v| v.into_iter().map(PathBuf::from).collect()),
+            ..Default::default()
+        };
+
+        let app_cb = app.clone();
+        let name_cb = cloud_name.clone();
+        let mut on_progress = move |p: &SendProgress| {
+            let _ = app_cb.emit(
+                "external-upload-progress",
+                ExternalProgressPayload {
+                    game_name: name_cb.clone(),
+                    percent: p.percent,
+                    bytes_done: p.bytes_done,
+                    bytes_total: p.bytes_total,
+                    files_done: p.files_done,
+                    files_total: p.files_total,
+                    current_file: p.current_file.clone(),
+                    waiting_teledisco: p.waiting_teledisco,
+                },
+            );
+        };
+
+        match send_game(
+            &client,
+            &src_path,
+            Path::new(&config.library_root),
+            &cloud_name,
+            &opts,
+            cancel,
+            &mut on_progress,
+        ) {
+            Ok(rep) => {
+                let ok = rep.verified
+                    && !rep.cancelled
+                    && !rep.paused_waiting_teledisco
+                    && rep.failed.is_empty();
+                let msg = if ok {
+                    format!(
+                        "\"{}\" enviado para a nuvem ({} enviado(s), {} pulado(s)).",
+                        cloud_name, rep.sent, rep.skipped
+                    )
+                } else if rep.paused_waiting_teledisco {
+                    "Aguardando o TeleDisco: servidor indisponível.".to_string()
+                } else if rep.cancelled {
+                    format!("Envio de \"{}\" cancelado.", cloud_name)
+                } else if !rep.failed.is_empty() {
+                    format!(
+                        "{} arquivo(s) falharam no envio de \"{}\".",
+                        rep.failed.len(),
+                        cloud_name
+                    )
+                } else {
+                    format!(
+                        "Verificação final de \"{}\" encontrou divergências.",
+                        cloud_name
+                    )
+                };
+                let _ = app.emit(
+                    "external-upload-finished",
+                    ExternalFinishedPayload {
+                        game_name: cloud_name,
+                        ok,
+                        cancelled: rep.cancelled,
+                        paused_waiting_teledisco: rep.paused_waiting_teledisco,
+                        sent: rep.sent,
+                        skipped: rep.skipped,
+                        failed: rep
+                            .failed
+                            .into_iter()
+                            .map(|f| ExternalFailureDto {
+                                path: f.path.to_string_lossy().replace('\\', "/"),
+                                message: f.message,
+                            })
+                            .collect(),
+                        mismatched: rep.mismatched,
+                        message: msg,
+                    },
+                );
+            }
+            Err(e) => {
+                let _ = app.emit(
+                    "external-upload-finished",
+                    ExternalFinishedPayload {
+                        game_name: cloud_name,
+                        ok: false,
+                        cancelled: false,
+                        paused_waiting_teledisco: e.contains("TeleDisco indisponível"),
+                        sent: 0,
+                        skipped: 0,
+                        failed: Vec::new(),
+                        mismatched: Vec::new(),
+                        message: e,
+                    },
+                );
+            }
+        }
+    });
+
+    Ok(())
+}
+
+fn verification_key(origem: &Path, pasta_na_nuvem: &str) -> String {
+    format!(
+        "{}|{}",
+        norm_ci_parts(origem).join("\\"),
+        pasta_na_nuvem.trim().to_lowercase()
+    )
+}
+
+fn path_is_inside(child: &Path, root: &Path) -> bool {
+    let c = norm_ci_parts(child);
+    let r = norm_ci_parts(root);
+    !r.is_empty() && c.len() >= r.len() && c.starts_with(&r)
+}
+
+fn cache_direct_child_folder(src: &Path, cache_root: &Path) -> Option<String> {
+    let abs_src = std::path::absolute(src).unwrap_or_else(|_| src.to_path_buf());
+    let abs_root = std::path::absolute(cache_root).unwrap_or_else(|_| cache_root.to_path_buf());
+    let parent = abs_src.parent()?;
+    if norm_ci_parts(parent) != norm_ci_parts(&abs_root) {
+        return None;
+    }
+    abs_src
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+}
+
+/// Origem dentro do cache_root: usa o fluxo "Remover do SSD" existente (o registro volta a "Na Nuvem").
+fn remove_cache_copy_route(
+    config: &Config,
+    index_path: &Path,
+    src_path: &Path,
+    stored: &StoredVerification,
+    cloud_name: &str,
+    checked: usize,
+) -> Result<DeleteCopyDto, String> {
+    let cache_root = Path::new(&config.cache_root);
+    let folder = cache_direct_child_folder(src_path, cache_root).ok_or_else(|| {
+        "A origem está dentro do cache_root, mas não é uma pasta de jogo do cache.".to_string()
+    })?;
+    let state = load_cache_state(cache_root).map_err(|e| e.to_string())?;
+    let entry = state
+        .entries
+        .iter()
+        .find(|e| e.folder.eq_ignore_ascii_case(&folder))
+        .cloned();
+    let deleted_files = stored.report.identical;
+    let deleted_bytes: u64 = stored.report.files.iter().map(|f| f.local_size).sum();
+
+    if let Some(entry) = entry {
+        if entry.in_use {
+            return Err("Não é possível remover: o jogo está em uso no momento.".to_string());
+        }
+        if entry.state == CacheEntryState::Staging {
+            return Err("Não é possível remover: o jogo está sendo copiado para o SSD.".to_string());
+        }
+        if entry.pending_saves {
+            return Err(
+                "Não é possível remover: o jogo possui saves pendentes de sincronização."
+                    .to_string(),
+            );
+        }
+        let rep = remove_game(config, &entry.id, true).map_err(|e| e.to_string())?;
+        if !rep.errors.is_empty() {
+            return Err(rep.errors.join("; "));
+        }
+        log_verify_counts(cache_root, cloud_name, checked, deleted_files, 0);
+        let still_in_library = load_index(index_path)
+            .map(|idx| idx.games.iter().any(|g| g.id == entry.id))
+            .unwrap_or(false);
+        Ok(DeleteCopyDto {
+            deleted: deleted_files,
+            kept: 0,
+            deleted_bytes,
+            removed_dirs: 0,
+            skipped_links: Vec::new(),
+            kept_reasons: Vec::new(),
+            message: format!(
+                "apagados {}, mantidos 0 (removido do SSD; registro voltou a Na Nuvem)",
+                deleted_files
+            ),
+            cache_removed: true,
+            gone: !still_in_library,
+        })
+    } else {
+        let target = resolve_cache_path(cache_root, &folder).map_err(|e| e.to_string())?;
+        if target.exists() {
+            std::fs::remove_dir_all(&target)
+                .map_err(|e| format!("Não foi possível apagar {}: {}", target.display(), e))?;
+        }
+        log_verify_counts(cache_root, cloud_name, checked, deleted_files, 0);
+        Ok(DeleteCopyDto {
+            deleted: deleted_files,
+            kept: 0,
+            deleted_bytes,
+            removed_dirs: 0,
+            skipped_links: Vec::new(),
+            kept_reasons: Vec::new(),
+            message: format!("apagados {}, mantidos 0 (removido do SSD)", deleted_files),
+            cache_removed: true,
+            gone: true,
+        })
+    }
+}
+
+/// Confere os arquivos locais contra a pasta na nuvem via servidor WebDAV local (GET com Range).
+/// Resultado e tempo de execução ficam apenas em memória; nada é gravado além do log de contagens.
+#[tauri::command]
+fn verify_game(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, PlayState>,
+    origem: String,
+    pasta_na_nuvem: String,
+    game_id: Option<String>,
+    only_rels: Option<Vec<String>>,
+) -> Result<(), String> {
+    let base_dir = resolve_base_dir()?;
+    let config_path = base_dir.join("config.json");
+    let config = load_config(&config_path).map_err(|e| e.to_string())?;
+    let cloud_name = validate_cloud_folder_name(&pasta_na_nuvem)?;
+    let src_path = PathBuf::from(origem.trim());
+    if !std::fs::metadata(&src_path).map(|m| m.is_dir()).unwrap_or(false) {
+        return Err("Pasta de origem inválida ou não encontrada.".to_string());
+    }
+    if state
+        .verify_running
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("Já existe uma conferência em andamento.".to_string());
+    }
+    let running_guard = FlagGuard(Arc::clone(&state.verify_running));
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut guard = state
+            .verify_cancel
+            .lock()
+            .map_err(|_| "Erro interno ao acessar cancelamento da conferência.".to_string())?;
+        *guard = Arc::clone(&cancel);
+    }
+    let verifications = Arc::clone(&state.verifications);
+    let library_root = PathBuf::from(&config.library_root);
+    let cache_root = PathBuf::from(&config.cache_root);
+    let is_subset = only_rels.is_some();
+
+    std::thread::spawn(move || {
+        let _running = running_guard;
+        let client = CloudHttpClient::new();
+        let app_prog = app.clone();
+        let name_prog = cloud_name.clone();
+        let id_prog = game_id.clone();
+        let mut on_progress = move |p: &VerifyProgress| {
+            let percent = if p.files_total > 0 {
+                ((p.files_done as f64 / p.files_total as f64) * 100.0).min(100.0)
+            } else {
+                0.0
+            };
+            let _ = app_prog.emit(
+                "verify-progress",
+                VerifyProgressPayload {
+                    game_id: id_prog.clone(),
+                    game_name: name_prog.clone(),
+                    files_done: p.files_done,
+                    files_total: p.files_total,
+                    bytes_done: p.bytes_done,
+                    bytes_total: p.bytes_total,
+                    mb_per_s: p.mb_per_s,
+                    current_file: p.current_file.clone(),
+                    percent,
+                },
+            );
+        };
+
+        let only_paths: Option<Vec<PathBuf>> =
+            only_rels.map(|v| v.into_iter().map(PathBuf::from).collect());
+        let result = match only_paths.as_deref() {
+            Some(rels) => engine_verify_game_files(
+                &client,
+                &src_path,
+                &library_root,
+                &cloud_name,
+                Some(rels),
+                Arc::clone(&cancel),
+                &mut on_progress,
+            ),
+            None => engine_verify_game(
+                &client,
+                &src_path,
+                &library_root,
+                &cloud_name,
+                Arc::clone(&cancel),
+                &mut on_progress,
+            ),
+        };
+
+        let key = verification_key(&src_path, &cloud_name);
+        let payload = match result {
+            Ok(report) => {
+                let merged = {
+                    let stored_report = report.clone();
+                    if let Ok(mut map) = verifications.lock() {
+                        if is_subset && map.contains_key(&key) {
+                            if let Some(existing) = map.get_mut(&key) {
+                                existing.report.merge_subset(&report);
+                                existing.report.clone()
+                            } else {
+                                stored_report
+                            }
+                        } else {
+                            map.insert(
+                                key.clone(),
+                                StoredVerification {
+                                    origem: src_path.clone(),
+                                    pasta_na_nuvem: cloud_name.clone(),
+                                    report: report.clone(),
+                                },
+                            );
+                            stored_report
+                        }
+                    } else {
+                        stored_report
+                    }
+                };
+                let total_files = merged.files.len();
+                let all_identical = merged.all_identical();
+                let different_rels: Vec<String> = merged
+                    .files
+                    .iter()
+                    .filter(|f| f.status == VerifyStatus::Different)
+                    .map(|f| f.rel.to_string_lossy().replace('\\', "/"))
+                    .collect();
+                let message = if merged.cancelled {
+                    "Conferência cancelada.".to_string()
+                } else if all_identical {
+                    format!("Conferido: {} de {} idênticos", merged.identical, total_files)
+                } else if merged.complete {
+                    format!(
+                        "Conferido: {} de {} idênticos ({} diferentes, {} erros)",
+                        merged.identical, total_files, merged.different, merged.errors
+                    )
+                } else {
+                    format!(
+                        "Conferência incompleta: {} de {} idênticos ({} diferentes, {} erros)",
+                        merged.identical, total_files, merged.different, merged.errors
+                    )
+                };
+                log_verify_counts(&cache_root, &cloud_name, total_files, 0, 0);
+                VerifyFinishedPayload {
+                    game_id,
+                    game_name: cloud_name,
+                    cancelled: merged.cancelled,
+                    complete: merged.complete,
+                    identical: merged.identical,
+                    different: merged.different,
+                    errors: merged.errors,
+                    total_files,
+                    total_bytes: merged.total_bytes,
+                    all_identical,
+                    different_rels,
+                    message,
+                }
+            }
+            Err(e) => VerifyFinishedPayload {
+                game_id,
+                game_name: cloud_name,
+                cancelled: cancel.load(Ordering::SeqCst),
+                complete: false,
+                identical: 0,
+                different: 0,
+                errors: 1,
+                total_files: 0,
+                total_bytes: 0,
+                all_identical: false,
+                different_rels: Vec::new(),
+                message: e,
+            },
+        };
+        let _ = app.emit("verify-finished", payload);
+    });
+
+    Ok(())
+}
+
+/// Cancela a conferência em andamento.
+#[tauri::command]
+fn cancel_verify(state: tauri::State<'_, PlayState>) -> Result<bool, String> {
+    let guard = state
+        .verify_cancel
+        .lock()
+        .map_err(|_| "Erro interno ao acessar cancelamento da conferência.".to_string())?;
+    guard.store(true, Ordering::SeqCst);
+    Ok(true)
+}
+
+/// Apaga a cópia local conferida. Origem dentro do cache_root usa o fluxo "Remover do SSD";
+/// fora dele, apaga arquivo por arquivo com todas as recusas de caminho.
+#[tauri::command]
+fn delete_my_copy(
+    state: tauri::State<'_, PlayState>,
+    origem: String,
+    pasta_na_nuvem: String,
+) -> Result<DeleteCopyDto, String> {
+    let base_dir = resolve_base_dir()?;
+    let config_path = base_dir.join("config.json");
+    let index_path = base_dir.join("library_index.json");
+    let config = load_config(&config_path).map_err(|e| e.to_string())?;
+    let cloud_name = validate_cloud_folder_name(&pasta_na_nuvem)?;
+    let src_path = PathBuf::from(origem.trim());
+    let key = verification_key(&src_path, &cloud_name);
+    let stored = {
+        let guard = state
+            .verifications
+            .lock()
+            .map_err(|_| "Erro interno ao acessar conferência.".to_string())?;
+        guard.get(&key).cloned()
+    };
+    let Some(stored) = stored else {
+        return Err(
+            "Faça uma conferência completa com 100% idênticos antes de apagar a cópia local."
+                .to_string(),
+        );
+    };
+    if norm_ci_parts(&stored.origem) != norm_ci_parts(&src_path)
+        || !stored.pasta_na_nuvem.eq_ignore_ascii_case(&cloud_name)
+    {
+        return Err("A conferência salva não corresponde a esta pasta.".to_string());
+    }
+    if !stored.report.all_identical() {
+        return Err(
+            "A conferência precisa estar completa e 100% idêntica para apagar a cópia local."
+                .to_string(),
+        );
+    }
+    let cache_root = Path::new(&config.cache_root);
+    let library_root = Path::new(&config.library_root);
+    let checked = stored.report.files.len();
+
+    if path_is_inside(&src_path, cache_root) {
+        return remove_cache_copy_route(
+            &config,
+            &index_path,
+            &src_path,
+            &stored,
+            &cloud_name,
+            checked,
+        );
+    }
+
+    let del = delete_verified_copy(&src_path, library_root, cache_root, None, &stored.report)?;
+    log_verify_counts(cache_root, &cloud_name, checked, del.deleted, del.kept);
+    let kept_reasons: Vec<String> = del
+        .kept_items
+        .iter()
+        .map(|k| format!("{}: {}", k.rel, k.reason))
+        .collect();
+    let mut message = format!("apagados {}, mantidos {}", del.deleted, del.kept);
+    if !del.skipped_links.is_empty() {
+        message.push_str(&format!(
+            " (links simbólicos/junctions ignorados: {})",
+            del.skipped_links.join(", ")
+        ));
+    }
+    Ok(DeleteCopyDto {
+        deleted: del.deleted,
+        kept: del.kept,
+        deleted_bytes: del.deleted_bytes,
+        removed_dirs: del.removed_dirs,
+        skipped_links: del.skipped_links,
+        kept_reasons,
+        message,
+        cache_removed: false,
+        gone: false,
+    })
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -2431,7 +3270,13 @@ pub fn run() {
             get_cache_summary,
             get_card_state,
             get_history_summary,
-            clear_history
+            clear_history,
+            check_webdav_status,
+            plan_external_upload,
+            send_external_folder,
+            verify_game,
+            cancel_verify,
+            delete_my_copy
         ])
         .run(tauri::generate_context!())
         .expect("erro ao iniciar aplicação Tauri");
@@ -2460,6 +3305,9 @@ mod tests {
             policy_mode: "limit_gb".to_string(),
             policy_value: 80,
             auto_upload_new: false,
+            upload_parallel: 2,
+            prevent_sleep_during_upload: true,
+            auto_delete_after_verify: false,
         };
 
         let err = save_config_with_validator_timeout(

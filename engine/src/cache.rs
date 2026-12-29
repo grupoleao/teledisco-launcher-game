@@ -1,5 +1,6 @@
 //! Cache local, stage in e política de limpeza.
 
+use crate::cloud_http::{send_game, CloudHttpClient, SendOptions, SendProgress, SendReport};
 use crate::config::{CachePolicy, Config};
 use crate::manifest::write_manifest;
 use crate::perf_log::{PhaseAccum, PhaseTimer};
@@ -1055,6 +1056,103 @@ fn set_entry_state(cache_root: &Path, id: &str, new_state: CacheEntryState) -> R
         e.state = new_state;
     }
     save_cache_state(cache_root, &registry)
+}
+
+/// Converte entradas `uploading` interrompidas em `local_only` ao abrir o launcher.
+pub fn mark_interrupted_uploads_local_only(cache_root: &Path) -> Result<usize, CacheError> {
+    let mut registry = load_cache_state(cache_root)?;
+    let mut changed = 0usize;
+    for entry in &mut registry.entries {
+        if entry.state == CacheEntryState::Uploading {
+            entry.state = CacheEntryState::LocalOnly;
+            changed += 1;
+        }
+    }
+    if changed > 0 {
+        save_cache_state(cache_root, &registry)?;
+    }
+    Ok(changed)
+}
+
+/// Envia um jogo novo do cache SSD (`<cache_root>\<folder>`) para a nuvem via `send_game` (WebDAV HTTP).
+/// Ao final, se verificado por `PROPFIND`, marca `ready`; senão marca `local_only`.
+pub fn upload_new_game_http(
+    client: &CloudHttpClient,
+    config: &Config,
+    id: &str,
+    folder: &str,
+    confirm_replace: bool,
+    only_rels: Option<Vec<PathBuf>>,
+    cancel: Arc<AtomicBool>,
+    on_progress: &mut dyn FnMut(&SendProgress),
+) -> Result<SendReport, CacheError> {
+    let cache_root = Path::new(&config.cache_root);
+    let library_root = Path::new(&config.library_root);
+    let src = resolve_cache_path(cache_root, folder)?;
+    if !src.is_dir() {
+        return Err(CacheError::GameNotFound(format!(
+            "pasta '{}' não encontrada no cache SSD",
+            folder
+        )));
+    }
+
+    let mut registry = load_cache_state(cache_root)?;
+    let now = unix_now();
+    let size = dir_size(&src);
+    match registry
+        .entries
+        .iter_mut()
+        .find(|e| e.id == id || e.folder == folder)
+    {
+        Some(e) => {
+            e.id = id.to_string();
+            e.folder = folder.to_string();
+            e.size_bytes = size;
+            e.state = CacheEntryState::Uploading;
+            e.last_used = now;
+        }
+        None => {
+            registry.entries.push(CacheEntry {
+                id: id.to_string(),
+                folder: folder.to_string(),
+                size_bytes: size,
+                state: CacheEntryState::Uploading,
+                last_used: now,
+                staged_at: now,
+                in_use: false,
+                pending_saves: false,
+                temporary: false,
+            });
+        }
+    }
+    save_cache_state(cache_root, &registry)?;
+
+    let opts = SendOptions {
+        upload_parallel: config.upload_parallel,
+        confirm_replace,
+        prevent_sleep: config.prevent_sleep_during_upload,
+        cache_root_for_log: Some(cache_root.to_path_buf()),
+        game_id_for_log: id.to_string(),
+        only_rels,
+        ..Default::default()
+    };
+
+    match send_game(client, &src, library_root, folder, &opts, cancel, on_progress) {
+        Ok(rep) => {
+            if rep.verified && !rep.cancelled && rep.failed.is_empty() && !rep.paused_waiting_teledisco
+            {
+                let _ = write_manifest(cache_root, id, &src);
+                set_entry_state(cache_root, id, CacheEntryState::Ready)?;
+            } else {
+                let _ = set_entry_state(cache_root, id, CacheEntryState::LocalOnly);
+            }
+            Ok(rep)
+        }
+        Err(e) => {
+            let _ = set_entry_state(cache_root, id, CacheEntryState::LocalOnly);
+            Err(CacheError::Invalid(e))
+        }
+    }
 }
 
 /// Pré-carrega um jogo no SSD (`stage_in`) sem executar, recusando em modo `none` e quando o

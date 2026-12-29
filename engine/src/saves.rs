@@ -1,5 +1,6 @@
 //! Saves: sincronização nuvem <-> cache e caminhos externos do usuário.
 
+use crate::cloud_http::{sync_tree_http, CloudHttpClient};
 use crate::config::Config;
 use crate::index::Index;
 use std::collections::{HashMap, HashSet};
@@ -12,6 +13,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// Tolerância de mtime na comparação (2 s).
 const MTIME_TOLERANCE_SECS: u64 = 2;
+/// Subpasta do `library_root` onde ficam os saves externos do usuário.
+pub const CLOUD_SAVES_DIR: &str = "_CloudStageSaves";
 /// Pastas reconhecidas automaticamente como saves (minúsculas).
 pub const AUTO_SAVE_DIR_NAMES: [&str; 5] = ["savegame", "saves", "saved", "profile", "userdata"];
 
@@ -357,7 +360,7 @@ fn collect_auto_save_dirs(dir: &Path, level: u32, out: &mut Vec<PathBuf>) {
 
 /// Raiz dos saves do usuário na nuvem.
 pub fn cloud_saves_root(library_root: &Path) -> PathBuf {
-    library_root.join("_CloudStageSaves")
+    library_root.join(CLOUD_SAVES_DIR)
 }
 
 /// Rótulo de um caminho de save: `<último nome>-<8 hex>`.
@@ -474,6 +477,61 @@ pub fn sync_all_saves(config: &Config, index: &Index, id: &str, cancel: &AtomicB
     };
     let mut report = sync_auto_saves(config, &game.folder, cancel);
     report.merge(sync_user_saves(config, &game.folder, &game.save_paths, cancel));
+    report
+}
+
+/// Versão HTTP WebDAV de `sync_all_saves`: envia saves automáticos e externos direto pelo
+/// cliente WebDAV do TeleDisco sem gravar na unidade T:.
+pub fn sync_all_saves_http(
+    client: &CloudHttpClient,
+    config: &Config,
+    index: &Index,
+    id: &str,
+    cancel: &AtomicBool,
+) -> SyncReport {
+    let Some(game) = index.games.iter().find(|g| g.id == id) else {
+        return SyncReport {
+            errors: vec![format!("jogo '{}' não encontrado no índice", id)],
+            ..Default::default()
+        };
+    };
+
+    let cache_game = Path::new(&config.cache_root).join(&game.folder);
+    let library_root = Path::new(&config.library_root);
+    let retry_delay = std::time::Duration::from_secs(10);
+    let mut report = SyncReport::default();
+
+    for dir in find_auto_save_dirs(&cache_game) {
+        let rel = match dir.strip_prefix(&cache_game) {
+            Ok(r) => r.to_path_buf(),
+            Err(_) => continue,
+        };
+        let remote_base = Path::new(&game.folder).join(&rel);
+        let hr = sync_tree_http(client, &dir, library_root, &remote_base, None, retry_delay, cancel);
+        report.merge(SyncReport {
+            copied: hr.copied,
+            bytes: hr.bytes,
+            skipped: hr.skipped,
+            conflicts: hr.conflicts,
+            errors: hr.errors,
+        });
+    }
+
+    for sp in &game.save_paths {
+        let p = Path::new(sp);
+        let remote_base = Path::new(CLOUD_SAVES_DIR)
+            .join(&game.folder)
+            .join(user_save_label(p));
+        let hr = sync_tree_http(client, p, library_root, &remote_base, None, retry_delay, cancel);
+        report.merge(SyncReport {
+            copied: hr.copied,
+            bytes: hr.bytes,
+            skipped: hr.skipped,
+            conflicts: hr.conflicts,
+            errors: hr.errors,
+        });
+    }
+
     report
 }
 

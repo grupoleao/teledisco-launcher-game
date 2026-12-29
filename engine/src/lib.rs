@@ -7,6 +7,7 @@
 //! Só biblioteca padrão do Rust, compatível com Rust 1.75+ e Windows 10/11.
 
 pub mod cache;
+pub mod cloud_http;
 pub mod config;
 pub mod history;
 pub mod index;
@@ -15,13 +16,22 @@ pub mod perf_log;
 pub mod runner;
 pub mod saves;
 pub mod scanner;
+pub mod verify;
 
 pub use cache::{
     apply_after_close, confirm_handoff, enforce_policy, free_space_bytes, game_exceeds_cache_cap,
-    list_orphans, list_unregistered_cache_folders, load_cache_state, plan_eviction, preload_game,
-    remove_game, remove_temporary, save_cache_state, stage_in, unix_now, upload_new_game,
-    upload_new_game_with_retry, validate_folder_name, CacheEntry, CacheEntryState, CacheError,
-    CacheState, EnforceReport, RemoveReport, StageReport, UploadReport,
+    list_orphans, list_unregistered_cache_folders, load_cache_state,
+    mark_interrupted_uploads_local_only, plan_eviction, preload_game, remove_game,
+    remove_temporary, save_cache_state, stage_in, unix_now, upload_new_game,
+    upload_new_game_http, upload_new_game_with_retry, validate_folder_name, CacheEntry,
+    CacheEntryState, CacheError, CacheState, EnforceReport, RemoveReport, StageReport,
+    UploadReport,
+};
+pub use cloud_http::{
+    discover_teledisco_webdav, map_library_path_to_webdav, parse_rclone_cmdline, plan_send_game,
+    redact_token, send_game, sync_tree_http, validate_local_webdav_url, CloudHttpClient,
+    FilePlanKind, HttpSyncReport, PlannedFile, RemoteEntry, SendFailure, SendOptions, SendPlan,
+    SendProgress, SendReport, WebDavCreds,
 };
 pub use config::{
     load_config, normalize_cache_root, save_config, validate_config, CachePolicy, Config,
@@ -40,10 +50,11 @@ pub use manifest::{
     sync_game_folder, write_manifest, FolderSyncEvent, FolderSyncOutcome, GameManifest,
     ManifestEntry, MANIFEST_DIR, MANIFEST_VERSION,
 };
-pub use perf_log::{log_path as perf_log_path, log_phase_ms, PhaseAccum, PhaseTimer, LOG_FILE};
+pub use perf_log::{log_path as perf_log_path, log_phase_ms, log_verify_counts, PhaseAccum, PhaseTimer, LOG_FILE};
 pub use runner::{
-    is_exe_running, play, play_local_only, play_with_events, recover_cache_entries, PlayPhase,
-    PlayReport, RecoveryReport, RunnerError, StageCopyStats,
+    is_exe_running, play, play_local_only, play_with_events, play_with_events_http,
+    recover_cache_entries, recover_cache_entries_http, PlayPhase, PlayReport, RecoveryReport,
+    RunnerError, StageCopyStats,
 };
 pub use saves::{
     add_user_save_path, cloud_saves_root, discover_save_candidates,
@@ -57,6 +68,11 @@ pub use scanner::{
     check_stability_with, clean_title, is_ignored_folder_name, make_unique_id,
     measure_game_folder, scan_library, scan_library_with_progress, scan_single_game,
     upsert_scanned_game, FolderSnapshot, ScanError, ScanReport, SingleGameScan,
+};
+pub use verify::{
+    delete_verified_copy, validate_delete_folder, verify_game, verify_game_files, DeleteCopyReport,
+    DeleteKeptItem, VerifyFileResult, VerifyProgress, VerifyReport, VerifyStatus,
+    VERIFY_BLOCK_SIZE, VERIFY_PARALLEL_FILES,
 };
 
 use std::collections::VecDeque;

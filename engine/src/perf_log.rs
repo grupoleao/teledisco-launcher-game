@@ -59,6 +59,36 @@ pub fn log_phase_ms(
     }
 }
 
+/// Acrescenta uma linha de conferência/exclusão: somente o nome do jogo e as contagens.
+///
+/// Nunca grava caminho completo da origem nem token. Nunca propaga erro.
+pub fn log_verify_counts(
+    cache_root: &Path,
+    game_name: &str,
+    checked: usize,
+    deleted: usize,
+    kept: usize,
+) {
+    let line = format!(
+        "{} jogo={} conferidos={} apagados={} mantidos={}\n",
+        now_ms(),
+        sanitize(game_name),
+        checked,
+        deleted,
+        kept
+    );
+    if std::fs::create_dir_all(cache_root).is_err() {
+        return;
+    }
+    if let Ok(mut f) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path(cache_root))
+    {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
 /// Mede uma fase e grava a linha ao sair do escopo (inclusive em erro/cancelamento).
 pub struct PhaseTimer {
     cache_root: PathBuf,
@@ -185,6 +215,20 @@ mod tests {
     fn log_path_is_inside_cache_root() {
         let base = temp_dir("path");
         assert_eq!(log_path(&base), base.join("cloudstage.log"));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn verify_counts_log_only_has_game_and_counts() {
+        let base = temp_dir("verify_log");
+        log_verify_counts(&base, "Jogo Legal", 10, 8, 2);
+        let content = std::fs::read_to_string(log_path(&base)).unwrap();
+        assert!(content.contains("jogo=Jogo_Legal"), "{}", content);
+        assert!(content.contains("conferidos=10"), "{}", content);
+        assert!(content.contains("apagados=8"), "{}", content);
+        assert!(content.contains("mantidos=2"), "{}", content);
+        assert!(!content.contains("C:\\"), "não pode conter caminho: {}", content);
+        assert!(!content.contains("token"), "{}", content);
         std::fs::remove_dir_all(&base).unwrap();
     }
 }

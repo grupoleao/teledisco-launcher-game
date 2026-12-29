@@ -399,6 +399,38 @@ body {
   transition: width 0.15s linear;
 }
 
+.verify-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  margin-bottom: 16px;
+  border-radius: 10px;
+  background-color: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.verify-actions-text {
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.card-verify {
+  margin-top: 8px;
+  font-size: 0.8rem;
+}
+
+.card-verify-ok {
+  color: #6ee0a6;
+  font-weight: 600;
+}
+
+.card-verify-warn {
+  color: #f3c16f;
+  font-weight: 600;
+}
+
 .card-meta {
   display: flex;
   flex-direction: column;

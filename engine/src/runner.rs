@@ -4,11 +4,12 @@ use crate::cache::{
     apply_after_close, enforce_policy, load_cache_state, remove_temporary, save_cache_state,
     unix_now,
 };
+use crate::cloud_http::CloudHttpClient;
 use crate::config::{CachePolicy, Config};
 use crate::index::Index;
-use crate::manifest::{sync_game_folder, write_manifest, FolderSyncEvent};
+use crate::manifest::{sync_game_folder, sync_game_folder_http, write_manifest, FolderSyncEvent};
 use crate::perf_log::{PhaseAccum, PhaseTimer};
-use crate::saves::{find_auto_save_dirs, restore_user_saves, sync_all_saves};
+use crate::saves::{find_auto_save_dirs, restore_user_saves, sync_all_saves, sync_all_saves_http};
 use crate::{stage_in, Progress};
 use std::fmt;
 use std::io;
@@ -159,6 +160,31 @@ pub fn play_with_events(
     on_progress: &mut dyn FnMut(&Progress),
     on_phase: &mut dyn FnMut(PlayPhase),
 ) -> Result<PlayReport, RunnerError> {
+    play_with_events_inner(config, index, id, None, cancel, on_progress, on_phase)
+}
+
+/// Igual a `play_with_events`, mas envia alterações e saves exclusivamente via `CloudHttpClient`.
+pub fn play_with_events_http(
+    client: &CloudHttpClient,
+    config: &Config,
+    index: &mut Index,
+    id: &str,
+    cancel: Arc<AtomicBool>,
+    on_progress: &mut dyn FnMut(&Progress),
+    on_phase: &mut dyn FnMut(PlayPhase),
+) -> Result<PlayReport, RunnerError> {
+    play_with_events_inner(config, index, id, Some(client), cancel, on_progress, on_phase)
+}
+
+fn play_with_events_inner(
+    config: &Config,
+    index: &mut Index,
+    id: &str,
+    http_client: Option<&CloudHttpClient>,
+    cancel: Arc<AtomicBool>,
+    on_progress: &mut dyn FnMut(&Progress),
+    on_phase: &mut dyn FnMut(PlayPhase),
+) -> Result<PlayReport, RunnerError> {
     let cache_root = Path::new(&config.cache_root);
     // Tempos das gravações de estado somados numa única linha "gravacao_estado".
     let mut state_log = PhaseAccum::start(cache_root, id, "gravacao_estado");
@@ -169,7 +195,10 @@ pub fn play_with_events(
     {
         let state = load_cache_state(cache_root)?;
         if state.entries.iter().any(|e| e.id == id && e.pending_saves) {
-            let r = sync_all_saves(config, index, id, &cancel);
+            let r = match http_client {
+                Some(c) => sync_all_saves_http(c, config, index, id, &cancel),
+                None => sync_all_saves(config, index, id, &cancel),
+            };
             if r.has_errors() {
                 return Err(RunnerError::Cache(
                     "saves pendentes não puderam ser sincronizados; recusando abrir o jogo"
@@ -287,7 +316,12 @@ pub fn play_with_events(
                     on_phase(PlayPhase::GameSynced { files_done })
                 }
             };
-            sync_game_folder(config, id, &folder, &cancel, &mut on_folder_event)
+            match http_client {
+                Some(c) => {
+                    sync_game_folder_http(c, config, id, &folder, &cancel, &mut on_folder_event)
+                }
+                None => sync_game_folder(config, id, &folder, &cancel, &mut on_folder_event),
+            }
         };
         drop(folder_sync_phase);
         let mut game_errors = folder_sync.errors.clone();
@@ -307,7 +341,10 @@ pub fn play_with_events(
             files_done: 0,
             files_total: save_total,
         });
-        let sync = sync_all_saves(config, index, id, &cancel);
+        let sync = match http_client {
+            Some(c) => sync_all_saves_http(c, config, index, id, &cancel),
+            None => sync_all_saves(config, index, id, &cancel),
+        };
         on_phase(PlayPhase::SyncingSaves {
             files_done: save_total,
             files_total: save_total,
@@ -652,6 +689,25 @@ pub fn recover_cache_entries(
     index: &Index,
     cancel: &AtomicBool,
 ) -> Result<RecoveryReport, RunnerError> {
+    recover_cache_entries_inner(config, index, None, cancel)
+}
+
+/// Versão HTTP WebDAV de `recover_cache_entries`: envia alterações e saves pendentes via `CloudHttpClient`.
+pub fn recover_cache_entries_http(
+    client: &CloudHttpClient,
+    config: &Config,
+    index: &Index,
+    cancel: &AtomicBool,
+) -> Result<RecoveryReport, RunnerError> {
+    recover_cache_entries_inner(config, index, Some(client), cancel)
+}
+
+fn recover_cache_entries_inner(
+    config: &Config,
+    index: &Index,
+    http_client: Option<&CloudHttpClient>,
+    cancel: &AtomicBool,
+) -> Result<RecoveryReport, RunnerError> {
     let cache_root = Path::new(&config.cache_root);
     let state = load_cache_state(cache_root)?;
     let candidates: Vec<_> = state
@@ -695,7 +751,10 @@ pub fn recover_cache_entries(
         }
 
         // Pasta do jogo: envia só o que mudou desde o manifesto (só leitura local).
-        let folder_sync = sync_game_folder(config, &id, &folder, cancel, &mut |_| {});
+        let folder_sync = match http_client {
+            Some(c) => sync_game_folder_http(c, config, &id, &folder, cancel, &mut |_| {}),
+            None => sync_game_folder(config, &id, &folder, cancel, &mut |_| {}),
+        };
         let folder_ok = folder_sync.errors.is_empty()
             && folder_sync
                 .report
@@ -710,7 +769,10 @@ pub fn recover_cache_entries(
             continue;
         }
 
-        let sync = sync_all_saves(config, index, &id, cancel);
+        let sync = match http_client {
+            Some(c) => sync_all_saves_http(c, config, index, &id, cancel),
+            None => sync_all_saves(config, index, &id, cancel),
+        };
         if sync.has_errors() {
             report.errors.extend(sync.errors);
             continue;

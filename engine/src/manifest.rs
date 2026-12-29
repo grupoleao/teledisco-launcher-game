@@ -5,6 +5,7 @@
 //! Só lê o lado local: nada é consultado na nuvem para decidir o que mudou.
 
 use crate::cache::{unix_now, CacheError};
+use crate::cloud_http::{sync_tree_http, CloudHttpClient};
 use crate::config::Config;
 use crate::saves::{sync_newer_selected, SyncReport};
 use serde::{Deserialize, Serialize};
@@ -61,6 +62,18 @@ pub struct FolderSyncOutcome {
     pub report: Option<SyncReport>,
     /// Erros de leitura/gravação do manifesto.
     pub errors: Vec<String>,
+}
+
+impl FolderSyncOutcome {
+    /// `true` quando a sincronização ou a gravação do manifesto teve algum erro.
+    pub fn has_errors(&self) -> bool {
+        !self.errors.is_empty()
+            || self
+                .report
+                .as_ref()
+                .map(|r| r.has_errors())
+                .unwrap_or(false)
+    }
 }
 
 /// Nome de arquivo seguro para o id (ids podem conter `:` e outros caracteres inválidos).
@@ -252,6 +265,67 @@ pub fn sync_game_folder(
     };
     if let Err(e) = write_manifest(cache_root, id, &cache_game) {
         outcome.errors.push(e.to_string());
+    }
+    outcome
+}
+
+/// Versão HTTP WebDAV de `sync_game_folder`: envia alterações do cache direto para o TeleDisco
+/// local WebDAV sem escrever na unidade T:.
+pub fn sync_game_folder_http(
+    client: &CloudHttpClient,
+    config: &Config,
+    id: &str,
+    folder: &str,
+    cancel: &AtomicBool,
+    on_event: &mut dyn FnMut(FolderSyncEvent),
+) -> FolderSyncOutcome {
+    let cache_root = Path::new(&config.cache_root);
+    let cache_game = cache_root.join(folder);
+    let library_root = Path::new(&config.library_root);
+
+    let manifest = load_manifest(cache_root, id);
+    let changed = changed_files(manifest.as_ref(), &cache_game);
+    if changed.is_empty() {
+        return FolderSyncOutcome::default();
+    }
+
+    let bytes_total: u64 = changed.iter().map(|e| e.size).sum();
+    let rels: Vec<PathBuf> = changed.iter().map(|e| string_to_rel(&e.path)).collect();
+
+    on_event(FolderSyncEvent::Started {
+        files: changed.len() as u64,
+        bytes: bytes_total,
+    });
+    let http_rep = sync_tree_http(
+        client,
+        &cache_game,
+        library_root,
+        Path::new(folder),
+        Some(&rels),
+        std::time::Duration::from_secs(10),
+        cancel,
+    );
+    let report = SyncReport {
+        copied: http_rep.copied,
+        bytes: http_rep.bytes,
+        skipped: http_rep.skipped,
+        conflicts: http_rep.conflicts,
+        errors: http_rep.errors,
+    };
+    on_event(FolderSyncEvent::Finished {
+        files_done: report.copied,
+    });
+
+    let mut outcome = FolderSyncOutcome {
+        changed: changed.len() as u64,
+        bytes_total,
+        report: Some(report),
+        errors: Vec::new(),
+    };
+    if !outcome.has_errors() {
+        if let Err(e) = write_manifest(cache_root, id, &cache_game) {
+            outcome.errors.push(e.to_string());
+        }
     }
     outcome
 }

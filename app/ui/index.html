@@ -14,6 +14,7 @@
         <span id="game-count" class="badge">0 jogos</span>
       </div>
       <div class="topbar-actions">
+        <button id="send-folder-btn" class="btn-secondary" type="button">Enviar pasta de jogo...</button>
         <button id="scan-btn" class="btn-secondary" type="button">Atualizar Biblioteca</button>
         <button id="settings-btn" class="btn-secondary" type="button">Configurações</button>
       </div>
@@ -38,6 +39,7 @@
 
   <main class="container">
     <div id="status-banner" class="banner hidden"></div>
+    <div id="verify-actions" class="verify-actions hidden"></div>
     <section id="games-grid" class="grid" aria-live="polite"></section>
   </main>
 
@@ -85,10 +87,32 @@
           </label>
         </div>
 
+        <div class="field-row">
+          <label class="field">
+            <span>Envios simultâneos (1 a 4)</span>
+            <input id="cfg-upload-parallel" type="number" min="1" max="4" value="2" required />
+          </label>
+        </div>
+
+        <label class="field-checkbox">
+          <input id="cfg-prevent-sleep" type="checkbox" checked />
+          <span>Impedir que o PC durma durante envios</span>
+        </label>
+
         <label class="field-checkbox">
           <input id="cfg-auto-upload-new" type="checkbox" />
           <span>Enviar jogos novos automaticamente</span>
         </label>
+
+        <label class="field-checkbox">
+          <input id="cfg-auto-delete-verify" type="checkbox" />
+          <span>Apagar minha cópia automaticamente depois da conferência completa</span>
+        </label>
+
+        <div class="history-box">
+          <span id="cfg-webdav-status" class="history-text">Servidor TeleDisco: verificando...</span>
+          <button id="refresh-webdav-btn" class="btn-secondary" type="button">Verificar</button>
+        </div>
 
         <div class="history-box">
           <span id="settings-history" class="history-text"></span>
@@ -100,6 +124,35 @@
         <div class="modal-footer">
           <button id="cancel-settings-btn" class="btn-secondary" type="button">Cancelar</button>
           <button id="save-settings-btn" class="btn-save" type="submit">Salvar</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="external-upload-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="ext-upload-title">
+    <div class="modal">
+      <div class="modal-header">
+        <h2 id="ext-upload-title">Enviar pasta de jogo para a nuvem</h2>
+        <button id="close-ext-upload-btn" class="btn-icon" type="button" aria-label="Fechar">✕</button>
+      </div>
+      <form id="ext-upload-form" class="modal-body">
+        <label class="field">
+          <span>Nome do jogo na nuvem</span>
+          <input id="ext-cloud-name" type="text" required />
+        </label>
+        <label class="field-checkbox">
+          <input id="ext-verify-after" type="checkbox" checked />
+          <span>Conferir automaticamente ao terminar</span>
+        </label>
+        <label class="field-checkbox">
+          <input id="ext-auto-delete" type="checkbox" />
+          <span>Apagar minha cópia automaticamente depois da conferência completa</span>
+        </label>
+        <div id="ext-plan-info" class="history-text"></div>
+        <div id="ext-upload-error" class="form-error hidden"></div>
+        <div class="modal-footer">
+          <button id="cancel-ext-upload-btn" class="btn-secondary" type="button">Cancelar</button>
+          <button id="start-ext-upload-btn" class="btn-save" type="submit">Enviar</button>
         </div>
       </form>
     </div>
