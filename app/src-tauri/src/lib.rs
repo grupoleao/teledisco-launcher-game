@@ -20,6 +20,7 @@ use cloudstage_engine::{
 use cloudstage_engine::config::{
     load_config, normalize_cache_root, save_config, validate_config, CachePolicy, Config,
     CONFIG_VERSION, DEFAULT_BUFFER_MB, DEFAULT_LIMIT_GB, DEFAULT_THREADS, DEFAULT_UPLOAD_PARALLEL,
+    DEFAULT_UPLOAD_PARALLEL_SMALL,
 };
 use cloudstage_engine::index::{load_index, save_index, Index, INDEX_VERSION};
 use cloudstage_engine::runner::{
@@ -110,6 +111,10 @@ fn default_upload_parallel() -> usize {
     DEFAULT_UPLOAD_PARALLEL
 }
 
+fn default_upload_parallel_small() -> usize {
+    DEFAULT_UPLOAD_PARALLEL_SMALL
+}
+
 fn default_true() -> bool {
     true
 }
@@ -126,6 +131,9 @@ pub struct ConfigDto {
     pub auto_upload_new: bool,
     #[serde(default = "default_upload_parallel")]
     pub upload_parallel: usize,
+    /// Envios simultâneos de arquivos pequenos (até 1 MiB), em grupo próprio.
+    #[serde(default = "default_upload_parallel_small")]
+    pub upload_parallel_small: usize,
     #[serde(default = "default_true")]
     pub prevent_sleep_during_upload: bool,
     #[serde(default)]
@@ -199,6 +207,14 @@ pub struct ExternalProgressPayload {
     pub files_total: u64,
     pub current_file: Option<String>,
     pub waiting_teledisco: bool,
+    /// Média de arquivos por minuto nos últimos 5 minutos.
+    pub files_per_min: f64,
+    /// Restante estimado em segundos calculado por arquivos; `None` = "calculando" (< 2 min).
+    pub eta_files_secs: Option<f64>,
+    /// Algum PUT passou de 30 s sem erro ("Esperando o Telegram").
+    pub put_slow: bool,
+    /// Pausa atual por erro de conexão ("TeleDisco fora do ar"); 401 não conta.
+    pub teledisco_offline: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1086,6 +1102,7 @@ fn get_config() -> Result<Option<ConfigDto>, String> {
         policy_value,
         auto_upload_new: cfg.auto_upload_new,
         upload_parallel: cfg.upload_parallel,
+        upload_parallel_small: cfg.upload_parallel_small,
         prevent_sleep_during_upload: cfg.prevent_sleep_during_upload,
         auto_delete_after_verify: cfg.auto_delete_after_verify,
     }))
@@ -1123,6 +1140,7 @@ fn build_config_from_dto(cfg: &ConfigDto, config_path: &Path) -> Result<(Config,
         cache_policy,
         auto_upload_new: cfg.auto_upload_new,
         upload_parallel: cfg.upload_parallel,
+        upload_parallel_small: cfg.upload_parallel_small,
         prevent_sleep_during_upload: cfg.prevent_sleep_during_upload,
         auto_delete_after_verify: cfg.auto_delete_after_verify,
     };
@@ -2742,6 +2760,7 @@ fn send_external_folder(
         let client = CloudHttpClient::new();
         let opts = SendOptions {
             upload_parallel: config.upload_parallel,
+            upload_parallel_small: config.upload_parallel_small,
             confirm_replace,
             prevent_sleep: config.prevent_sleep_during_upload,
             cache_root_for_log: Some(PathBuf::from(&config.cache_root)),
@@ -2764,6 +2783,10 @@ fn send_external_folder(
                     files_total: p.files_total,
                     current_file: p.current_file.clone(),
                     waiting_teledisco: p.waiting_teledisco,
+                    files_per_min: p.files_per_min,
+                    eta_files_secs: p.eta_files_secs,
+                    put_slow: p.put_slow,
+                    teledisco_offline: p.teledisco_offline,
                 },
             );
         };
@@ -3306,6 +3329,7 @@ mod tests {
             policy_value: 80,
             auto_upload_new: false,
             upload_parallel: 2,
+            upload_parallel_small: 4,
             prevent_sleep_during_upload: true,
             auto_delete_after_verify: false,
         };

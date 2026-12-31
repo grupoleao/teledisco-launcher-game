@@ -1129,6 +1129,7 @@ pub fn upload_new_game_http(
 
     let opts = SendOptions {
         upload_parallel: config.upload_parallel,
+        upload_parallel_small: config.upload_parallel_small,
         confirm_replace,
         prevent_sleep: config.prevent_sleep_during_upload,
         cache_root_for_log: Some(cache_root.to_path_buf()),

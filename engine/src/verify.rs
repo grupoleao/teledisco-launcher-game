@@ -1336,4 +1336,46 @@ mod tests {
         assert!(origin.join("diff.bin").exists());
         fs::remove_dir_all(&base).unwrap();
     }
+
+    #[test]
+    fn verify_reports_server_ignoring_range() {
+        let srv = FakeDavServer::start("tokv4");
+        {
+            let mut st = srv.state.lock().unwrap();
+            st.ignore_range = true;
+            st.files
+                .insert("/Jogos/GameIgn/a.bin".to_string(), b"AAAA".to_vec());
+        }
+        let client = srv.client("tokv4");
+        let base = temp_dir("ign_range");
+        let src = base.join("GameIgn");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.bin"), b"AAAA").unwrap();
+
+        let rep = verify_game(
+            &client,
+            &src,
+            Path::new(r"T:\Jogos"),
+            "GameIgn",
+            Arc::new(AtomicBool::new(false)),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(rep.errors, 1);
+        assert!(!rep.all_identical());
+        let f = rep
+            .files
+            .iter()
+            .find(|f| rel_key(&f.rel) == "a.bin")
+            .unwrap();
+        assert!(
+            f.message
+                .as_deref()
+                .unwrap_or("")
+                .contains("ignorou o Range"),
+            "mensagem do erro: {:?}",
+            f.message
+        );
+        fs::remove_dir_all(&base).unwrap();
+    }
 }

@@ -4,6 +4,7 @@
 //! Downloads (`stage_in`/`preload`) continuam usando a unidade montada; envios
 //! passam exclusivamente por este cliente HTTP em `127.0.0.1` / `localhost`.
 
+use crate::config::DEFAULT_UPLOAD_PARALLEL_SMALL;
 use crate::perf_log::log_phase_ms;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -20,6 +21,26 @@ const DEFAULT_RETRY_DELAY: Duration = Duration::from_secs(10);
 const MAX_ATTEMPTS_PER_FILE: usize = 3;
 const TELE_WAIT_INTERVAL: Duration = Duration::from_secs(15);
 const TELE_WAIT_MAX: Duration = Duration::from_secs(10 * 60);
+/// Um PUT em andamento por mais que isso, sem erro, vira "Esperando o Telegram".
+const SLOW_PUT_NOTICE: Duration = Duration::from_secs(30);
+/// Arquivos até este tamanho vão para o grupo de envios pequenos.
+const SMALL_FILE_MAX_BYTES: u64 = 1024 * 1024;
+/// Um envio pequeno que passa disso sem terminar reduz o grupo de pequenos pela metade.
+const SMALL_UPLOAD_SLOW: Duration = Duration::from_secs(10);
+/// Tempo que o grupo de pequenos fica reduzido antes de voltar ao valor configurado.
+const SMALL_UPLOAD_PENALTY: Duration = Duration::from_secs(5 * 60);
+/// Intervalo de espera de um worker pequeno barrado pelo limite temporário.
+const SMALL_GATE_POLL: Duration = Duration::from_millis(50);
+/// Limite de bytes lidos no corpo de um `PROPFIND` (pastas com dezenas de milhares de arquivos).
+const MAX_PROPFIND_BODY_BYTES: u64 = 512 * 1024 * 1024;
+/// Corpo XML do `PROPFIND`: pede só `resourcetype` e `getcontentlength` para a resposta ficar
+/// pequena (nenhum fluxo usa `getlastmodified` do `PROPFIND`; o mtime vem do `HEAD`).
+const PROPFIND_REQUEST_BODY: &str = concat!(
+    r#"<?xml version="1.0" encoding="utf-8"?>"#,
+    r#"<D:propfind xmlns:D="DAV:"><D:prop>"#,
+    r#"<D:resourcetype/><D:getcontentlength/>"#,
+    r#"</D:prop></D:propfind>"#
+);
 
 /// Credenciais WebDAV descobertas do `rclone.exe` (mantidas apenas em memória).
 #[derive(Clone)]
@@ -306,6 +327,10 @@ impl CloudHttpClient {
             .timeout_read(STALL_TIMEOUT)
             .timeout_write(STALL_TIMEOUT)
             .build();
+        Self::with_agent(agent, discover)
+    }
+
+    fn with_agent(agent: ureq::Agent, discover: DiscoverFn) -> Self {
         Self {
             creds: Mutex::new(None),
             agent,
@@ -345,7 +370,7 @@ impl CloudHttpClient {
             .map_err(WebDavCallError::Unavailable)?;
         match op(&creds, &self.agent) {
             Ok(v) => Ok(v),
-            Err(err) if err.should_rediscover() => {
+            Err(err) if err.is_connection_issue() => {
                 let fresh = self
                     .rediscover()
                     .map_err(WebDavCallError::Unavailable)?;
@@ -376,7 +401,8 @@ impl CloudHttpClient {
                 .request("PROPFIND", &url)
                 .set("Authorization", &format!("Bearer {}", creds.token))
                 .set("Depth", "0")
-                .call();
+                .set("Content-Type", "application/xml; charset=utf-8")
+                .send_string(PROPFIND_REQUEST_BODY);
             match resp {
                 Ok(r) => {
                     let st = r.status();
@@ -411,7 +437,8 @@ impl CloudHttpClient {
                 .request("PROPFIND", &url)
                 .set("Authorization", &format!("Bearer {}", creds.token))
                 .set("Depth", "1")
-                .call();
+                .set("Content-Type", "application/xml; charset=utf-8")
+                .send_string(PROPFIND_REQUEST_BODY);
             match resp {
                 Ok(r) => {
                     let st = r.status();
@@ -421,9 +448,8 @@ impl CloudHttpClient {
                             dav_path, st
                         )));
                     }
-                    let body = r
-                        .into_string()
-                        .map_err(|e| WebDavCallError::Other(format!("erro lendo XML: {}", e)))?;
+                    let ctx = format!("lista da pasta {}", dav_path);
+                    let body = read_limited_body(r, MAX_PROPFIND_BODY_BYTES, &ctx)?;
                     Ok(parse_propfind_xml(&body, dav_path))
                 }
                 Err(ureq::Error::Status(404, _)) => Err(WebDavCallError::Other(format!(
@@ -528,8 +554,9 @@ impl CloudHttpClient {
         .map_err(|e| e.into_message())
     }
 
-    /// `GET` com `Range: bytes=start-end`. Aceita `206` (ou `200`, fatiando o corpo localmente).
-    /// Usado pela conferência local x nuvem em blocos de 4 MiB.
+    /// `GET` com `Range: bytes=start-end`. Só aceita `206`: se o servidor responder `200`
+    /// (ignorou o `Range`), devolve erro claro sem ler o corpo. O corpo lido fica limitado ao
+    /// tamanho do bloco pedido. Usado pela conferência local x nuvem em blocos de 4 MiB.
     pub fn get_range(&self, dav_path: &str, start: u64, len: u64) -> Result<Vec<u8>, String> {
         if len == 0 {
             return Ok(Vec::new());
@@ -545,28 +572,22 @@ impl CloudHttpClient {
             match resp {
                 Ok(r) => {
                     let st = r.status();
-                    if st != 206 && st != 200 {
+                    if st == 200 {
+                        return Err(WebDavCallError::Other(format!(
+                            "GET {}: o servidor ignorou o Range (HTTP 200 em vez de 206)",
+                            dav_path
+                        )));
+                    }
+                    if st != 206 {
                         return Err(WebDavCallError::Other(format!(
                             "GET {} retornou HTTP {}",
                             dav_path, st
                         )));
                     }
                     let mut buf = Vec::new();
-                    let mut reader = r.into_reader();
-                    reader.read_to_end(&mut buf).map_err(|e| {
-                        WebDavCallError::Other(format!(
-                            "erro lendo bloco de {}: {}",
-                            dav_path, e
-                        ))
+                    r.into_reader().take(len).read_to_end(&mut buf).map_err(|e| {
+                        WebDavCallError::Other(format!("erro lendo bloco de {}: {}", dav_path, e))
                     })?;
-                    if st == 200 && start > 0 {
-                        let skip = start as usize;
-                        if skip >= buf.len() {
-                            return Ok(Vec::new());
-                        }
-                        let take = (len as usize).min(buf.len() - skip);
-                        return Ok(buf[skip..skip + take].to_vec());
-                    }
                     Ok(buf)
                 }
                 Err(ureq::Error::Status(404, _)) => Err(WebDavCallError::Other(format!(
@@ -595,6 +616,19 @@ impl CloudHttpClient {
         cancel: &AtomicBool,
         on_bytes: &mut dyn FnMut(u64),
     ) -> Result<u64, String> {
+        self.put_file_typed(dav_path, local_path, cancel, on_bytes)
+            .map_err(|e| e.into_message())
+    }
+
+    /// Igual a `put_file`, mas preserva a classificação do erro (conexão x 401 x outro),
+    /// para o `send_game` distinguir "TeleDisco fora do ar" de token recusado.
+    fn put_file_typed(
+        &self,
+        dav_path: &str,
+        local_path: &Path,
+        cancel: &AtomicBool,
+        on_bytes: &mut dyn FnMut(u64),
+    ) -> Result<u64, WebDavCallError> {
         self.put_file_with_stall(dav_path, local_path, cancel, STALL_TIMEOUT, on_bytes)
     }
 
@@ -605,9 +639,13 @@ impl CloudHttpClient {
         cancel: &AtomicBool,
         stall_timeout: Duration,
         on_bytes: &mut dyn FnMut(u64),
-    ) -> Result<u64, String> {
+    ) -> Result<u64, WebDavCallError> {
         let meta = fs::metadata(local_path).map_err(|e| {
-            format!("não consegui ler metadados de {}: {}", local_path.display(), e)
+            WebDavCallError::Other(format!(
+                "não consegui ler metadados de {}: {}",
+                local_path.display(),
+                e
+            ))
         })?;
         let expected_size = meta.len();
 
@@ -650,6 +688,14 @@ impl CloudHttpClient {
                     }
                 }
                 Err(ureq::Error::Status(401, _)) => Err(WebDavCallError::Unauthorized),
+                Err(ureq::Error::Status(code, _))
+                    if code == 429 || code == 507 =>
+                {
+                    Err(WebDavCallError::Limit(format!(
+                        "PUT {} retornou HTTP {}",
+                        dav_path, code
+                    )))
+                }
                 Err(ureq::Error::Status(code, _)) => Err(WebDavCallError::Other(format!(
                     "PUT {} retornou HTTP {}",
                     dav_path, code
@@ -660,19 +706,19 @@ impl CloudHttpClient {
             }
         });
 
-        call_res.map_err(|e| e.into_message())?;
+        call_res?;
 
         // Confirma o tamanho remoto via HEAD imediatamente após o PUT.
-        match self.head(dav_path)? {
+        match self.head(dav_path).map_err(WebDavCallError::Other)? {
             Some((remote_size, _)) if remote_size == expected_size => Ok(expected_size),
-            Some((remote_size, _)) => Err(format!(
+            Some((remote_size, _)) => Err(WebDavCallError::Other(format!(
                 "HEAD pós-PUT divergiu em {}: esperado {} B, remoto {} B",
                 dav_path, expected_size, remote_size
-            )),
-            None => Err(format!(
+            ))),
+            None => Err(WebDavCallError::Other(format!(
                 "HEAD pós-PUT não encontrou {} na nuvem após HTTP 201",
                 dav_path
-            )),
+            ))),
         }
     }
 }
@@ -688,14 +734,13 @@ enum WebDavCallError {
     Unauthorized,
     Transport(String),
     Unavailable(String),
+    /// O servidor respondeu erro de limite (HTTP 429 ou 507).
+    Limit(String),
     Other(String),
 }
 
 impl WebDavCallError {
-    fn should_rediscover(&self) -> bool {
-        matches!(self, WebDavCallError::Unauthorized | WebDavCallError::Transport(_))
-    }
-
+    /// Conexão recusada, timeout de conexão ou 401: redescobre porta e token e repete uma vez.
     fn is_connection_issue(&self) -> bool {
         matches!(
             self,
@@ -703,6 +748,19 @@ impl WebDavCallError {
                 | WebDavCallError::Transport(_)
                 | WebDavCallError::Unavailable(_)
         )
+    }
+
+    /// Só falha de conexão (servidor fora do ar). 401 não conta como "fora do ar".
+    fn is_offline(&self) -> bool {
+        matches!(
+            self,
+            WebDavCallError::Transport(_) | WebDavCallError::Unavailable(_)
+        )
+    }
+
+    /// Erro de limite do servidor (429/507): reduz o grupo de envios pequenos.
+    fn is_limit(&self) -> bool {
+        matches!(self, WebDavCallError::Limit(_))
     }
 
     fn into_message(self) -> String {
@@ -713,7 +771,7 @@ impl WebDavCallError {
             WebDavCallError::Transport(m) | WebDavCallError::Unavailable(m) => {
                 format!("TeleDisco indisponível: {}", m)
             }
-            WebDavCallError::Other(m) => m,
+            WebDavCallError::Limit(m) | WebDavCallError::Other(m) => m,
         }
     }
 }
@@ -754,6 +812,29 @@ impl<'a> Read for ProgressReader<'a> {
         }
         Ok(n)
     }
+}
+
+/// Lê o corpo de uma resposta com limite de bytes, sem `into_string()` (no ureq ele falha
+/// acima de 10 MB com "response too big for into_string"). `context` identifica o que estava
+/// sendo lido na mensagem de erro.
+fn read_limited_body(
+    resp: ureq::Response,
+    limit: u64,
+    context: &str,
+) -> Result<String, WebDavCallError> {
+    let mut buf: Vec<u8> = Vec::new();
+    resp.into_reader()
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| WebDavCallError::Other(format!("{}: erro lendo resposta: {}", context, e)))?;
+    if buf.len() as u64 > limit {
+        return Err(WebDavCallError::Other(format!(
+            "{}: resposta maior que o limite de {} MiB",
+            context,
+            limit / (1024 * 1024)
+        )));
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 /// Faz parsing simples do XML `207 Multi-Status` retornado por `PROPFIND Depth: 1`.
@@ -821,24 +902,37 @@ fn normalize_dav_compare(path: &str) -> String {
     }
 }
 
+fn eq_ignore_case_at(hay: &[u8], pos: usize, needle: &[u8]) -> bool {
+    hay.len() >= pos + needle.len() && hay[pos..pos + needle.len()].eq_ignore_ascii_case(needle)
+}
+
+fn find_ignore_case(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    (0..=(hay.len() - needle.len())).find(|&i| hay[i..i + needle.len()].eq_ignore_ascii_case(needle))
+}
+
+/// Busca o início de uma tag pelo nome local, sem diferenciar maiúsculas e sem copiar o
+/// documento inteiro para minúsculas (a resposta do PROPFIND pode ter dezenas de MB).
 fn find_tag_start(haystack: &str, local_name: &str) -> Option<usize> {
-    let lower = haystack.to_ascii_lowercase();
-    let pat1 = format!("<{}", local_name);
-    let pat2 = format!(":{}", local_name);
-    let mut pos = 0;
-    while let Some(lt) = lower[pos..].find('<') {
-        let abs = pos + lt;
-        let slice = &lower[abs..];
-        if slice.starts_with(&pat1) {
-            let after = slice.as_bytes().get(pat1.len()).copied();
+    let bytes = haystack.as_bytes();
+    let pat_plain = format!("<{}", local_name);
+    let pat_ns = format!(":{}", local_name);
+    let mut pos = 0usize;
+    while let Some(rel) = bytes[pos..].iter().position(|&b| b == b'<') {
+        let abs = pos + rel;
+        if eq_ignore_case_at(bytes, abs, pat_plain.as_bytes()) {
+            let after = bytes.get(abs + pat_plain.len()).copied();
             if matches!(after, Some(b'>') | Some(b' ') | Some(b'\t') | Some(b'\r') | Some(b'\n')) {
                 return Some(abs);
             }
-        } else if let Some(gt) = slice.find('>') {
-            let tag_head = &slice[..gt];
-            if !tag_head.starts_with("</") && tag_head.contains(&pat2) {
-                if let Some(idx) = tag_head.find(&pat2) {
-                    let after = tag_head.as_bytes().get(idx + pat2.len()).copied();
+        } else if let Some(gt_rel) = bytes[abs..].iter().position(|&b| b == b'>') {
+            let tag_head = &bytes[abs..abs + gt_rel];
+            let is_close = tag_head.len() >= 2 && tag_head[0] == b'<' && tag_head[1] == b'/';
+            if !is_close {
+                if let Some(idx) = find_ignore_case(tag_head, pat_ns.as_bytes()) {
+                    let after = tag_head.get(idx + pat_ns.len()).copied();
                     if after.is_none() || matches!(after, Some(b' ') | Some(b'\t')) {
                         return Some(abs);
                     }
@@ -850,21 +944,24 @@ fn find_tag_start(haystack: &str, local_name: &str) -> Option<usize> {
     None
 }
 
+/// Busca o fim (`</nome>` ou `:nome>`) sem copiar o documento para minúsculas.
 fn find_tag_end(haystack: &str, local_name: &str) -> Option<usize> {
-    let lower = haystack.to_ascii_lowercase();
+    let bytes = haystack.as_bytes();
     let pat_plain = format!("</{}>", local_name);
     let pat_ns = format!(":{}>", local_name);
-    let mut pos = 0;
-    while let Some(lt) = lower[pos..].find("</") {
-        let abs = pos + lt;
-        let slice = &lower[abs..];
-        if slice.starts_with(&pat_plain) {
+    let ns = pat_ns.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = haystack[pos..].find("</") {
+        let abs = pos + rel;
+        if eq_ignore_case_at(bytes, abs, pat_plain.as_bytes()) {
             return Some(abs + pat_plain.len());
         }
-        if let Some(gt) = slice.find('>') {
-            let tag_close = &slice[..=gt];
-            if tag_close.ends_with(&pat_ns) {
-                return Some(abs + gt + 1);
+        if let Some(gt_rel) = bytes[abs..].iter().position(|&b| b == b'>') {
+            let gt = abs + gt_rel;
+            let tag_close = &bytes[abs..=gt];
+            if tag_close.len() >= ns.len() && tag_close[tag_close.len() - ns.len()..].eq_ignore_ascii_case(ns)
+            {
+                return Some(gt + 1);
             }
         }
         pos = abs + 2;
@@ -974,6 +1071,8 @@ pub struct SendPlan {
 #[derive(Debug, Clone)]
 pub struct SendOptions {
     pub upload_parallel: usize,
+    /// Envios simultâneos do grupo de arquivos pequenos (até 1 MiB), separado dos grandes.
+    pub upload_parallel_small: usize,
     pub confirm_replace: bool,
     pub prevent_sleep: bool,
     pub retry_delay: Duration,
@@ -982,12 +1081,19 @@ pub struct SendOptions {
     pub cache_root_for_log: Option<PathBuf>,
     pub game_id_for_log: String,
     pub only_rels: Option<Vec<PathBuf>>,
+    /// Tempo de um PUT em andamento a partir do qual o progresso marca `put_slow`.
+    pub slow_put_notice: Duration,
+    /// Tempo de um envio pequeno a partir do qual o grupo de pequenos cai pela metade.
+    pub small_upload_slow: Duration,
+    /// Tempo que o grupo de pequenos fica reduzido antes de voltar ao valor configurado.
+    pub small_upload_penalty: Duration,
 }
 
 impl Default for SendOptions {
     fn default() -> Self {
         Self {
             upload_parallel: 2,
+            upload_parallel_small: DEFAULT_UPLOAD_PARALLEL_SMALL,
             confirm_replace: false,
             prevent_sleep: true,
             retry_delay: DEFAULT_RETRY_DELAY,
@@ -996,7 +1102,143 @@ impl Default for SendOptions {
             cache_root_for_log: None,
             game_id_for_log: String::from("upload"),
             only_rels: None,
+            slow_put_notice: SLOW_PUT_NOTICE,
+            small_upload_slow: SMALL_UPLOAD_SLOW,
+            small_upload_penalty: SMALL_UPLOAD_PENALTY,
         }
+    }
+}
+
+/// Limite temporário do grupo de envios pequenos: cai pela metade depois de um envio
+/// lento ou de erro de limite, e volta ao valor configurado quando a penalidade vence.
+struct SmallGate {
+    configured: usize,
+    state: Mutex<SmallGateState>,
+}
+
+struct SmallGateState {
+    effective: usize,
+    penalty_until: Option<Instant>,
+}
+
+impl SmallGate {
+    fn new(configured: usize) -> Self {
+        let configured = configured.max(1);
+        Self {
+            configured,
+            state: Mutex::new(SmallGateState {
+                effective: configured,
+                penalty_until: None,
+            }),
+        }
+    }
+
+    /// Quantos envios pequenos podem rodar simultaneamente agora.
+    fn limit(&self, now: Instant) -> usize {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match st.penalty_until {
+            Some(until) if now < until => st.effective,
+            _ => self.configured,
+        }
+    }
+
+    /// Reduz o grupo pela metade (mínimo 1) por `penalty`. Devolve o novo limite quando mudou.
+    fn halve(&self, now: Instant, penalty: Duration) -> Option<usize> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let current = match st.penalty_until {
+            Some(until) if now < until => st.effective,
+            _ => self.configured,
+        };
+        let new_limit = (current / 2).max(1);
+        st.penalty_until = Some(now + penalty);
+        st.effective = new_limit;
+        if new_limit == current {
+            None
+        } else {
+            Some(new_limit)
+        }
+    }
+
+    /// Volta ao valor configurado quando a penalidade venceu; devolve o valor restaurado.
+    fn restore_if_due(&self, now: Instant) -> Option<usize> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let until = st.penalty_until?;
+        if now < until {
+            return None;
+        }
+        st.penalty_until = None;
+        let previous = st.effective;
+        st.effective = self.configured;
+        if previous == self.configured {
+            None
+        } else {
+            Some(self.configured)
+        }
+    }
+}
+
+/// Grava no `cloudstage.log` uma mudança do grupo de envios pequenos. Nunca propaga erro.
+fn log_small_group_change(
+    cache_root_for_log: &Option<PathBuf>,
+    game_id_for_log: &str,
+    phase: &str,
+) {
+    if let Some(cache_root) = cache_root_for_log {
+        log_phase_ms(cache_root, game_id_for_log, phase, unix_ms(), 0);
+    }
+}
+
+/// Ritmo de arquivos por minuto (média móvel dos últimos 5 min) e restante estimado
+/// calculado por arquivos (`None` enquanto houver menos de 2 min de dados).
+struct FileRateTracker {
+    window: Duration,
+    min_data: Duration,
+    samples: VecDeque<(Duration, u64)>,
+}
+
+impl FileRateTracker {
+    const WINDOW: Duration = Duration::from_secs(5 * 60);
+    const MIN_DATA: Duration = Duration::from_secs(2 * 60);
+
+    fn new() -> Self {
+        Self {
+            window: Self::WINDOW,
+            min_data: Self::MIN_DATA,
+            samples: VecDeque::new(),
+        }
+    }
+
+    /// Registra (tempo decorrido, arquivos concluídos) e devolve
+    /// `(arquivos por minuto na janela de 5 min, restante estimado em segundos)`.
+    fn observe(
+        &mut self,
+        elapsed: Duration,
+        files_done: u64,
+        files_total: u64,
+    ) -> (f64, Option<f64>) {
+        self.samples.push_back((elapsed, files_done));
+        let window_start = elapsed.saturating_sub(self.window);
+        while self.samples.len() > 2 && self.samples[1].0 < window_start {
+            self.samples.pop_front();
+        }
+        let base = self
+            .samples
+            .iter()
+            .find(|(t, _)| *t >= window_start)
+            .copied()
+            .unwrap_or((elapsed, files_done));
+        let span = elapsed.saturating_sub(base.0);
+        let files_per_min = if span.as_millis() >= 1 {
+            ((files_done.saturating_sub(base.1)) as f64) / (span.as_secs_f64() / 60.0)
+        } else {
+            0.0
+        };
+        let eta_secs = if elapsed >= self.min_data && files_per_min > 0.0 {
+            Some((files_total.saturating_sub(files_done) as f64) / files_per_min * 60.0)
+        } else {
+            None
+        };
+        (files_per_min, eta_secs)
     }
 }
 
@@ -1010,6 +1252,14 @@ pub struct SendProgress {
     pub files_total: u64,
     pub current_file: Option<String>,
     pub waiting_teledisco: bool,
+    /// Média de arquivos por minuto nos últimos 5 minutos.
+    pub files_per_min: f64,
+    /// Restante estimado em segundos calculado por arquivos; `None` = "calculando" (< 2 min).
+    pub eta_files_secs: Option<f64>,
+    /// Algum PUT em andamento passou de `slow_put_notice` sem erro ("Esperando o Telegram").
+    pub put_slow: bool,
+    /// A pausa atual é por erro de conexão ("TeleDisco fora do ar"); 401 não conta.
+    pub teledisco_offline: bool,
 }
 
 /// Falha de um arquivo individual no `send_game`.
@@ -1285,39 +1535,78 @@ pub fn send_game(
 
     let total_bytes: u64 = jobs.iter().map(|j| j.local_size).sum();
     let total_files = jobs.len() as u64;
-    let n_threads = opts.upload_parallel.clamp(1, 4).min(jobs.len().max(1));
+
+    // Duas filas independentes: arquivos grandes (> 1 MiB) em `upload_parallel` e arquivos
+    // pequenos (até 1 MiB) no grupo próprio `upload_parallel_small`. Os dois grupos rodam
+    // ao mesmo tempo, sem um bloquear o outro.
+    let (big_jobs, small_jobs): (Vec<PlannedFile>, Vec<PlannedFile>) = jobs
+        .into_iter()
+        .partition(|j| j.local_size > SMALL_FILE_MAX_BYTES);
+    let n_big = if big_jobs.is_empty() {
+        0
+    } else {
+        opts.upload_parallel.clamp(1, 4).min(big_jobs.len())
+    };
+    let n_small = if small_jobs.is_empty() {
+        0
+    } else {
+        opts.upload_parallel_small.clamp(1, 16).min(small_jobs.len())
+    };
+    let small_gate = Arc::new(SmallGate::new(n_small.max(1)));
 
     struct SendShared {
-        queue: Mutex<VecDeque<PlannedFile>>,
+        big_queue: Mutex<VecDeque<PlannedFile>>,
+        small_queue: Mutex<VecDeque<PlannedFile>>,
         bytes_done: AtomicU64,
         files_done: AtomicU64,
         sent: AtomicUsize,
         skipped: AtomicUsize,
         active_workers: AtomicUsize,
         waiting_teledisco: AtomicBool,
+        /// A pausa atual é por erro de conexão (não por 401).
+        teledisco_offline: AtomicBool,
         paused_timeout: AtomicBool,
         failures: Mutex<Vec<SendFailure>>,
         current_file: Mutex<Option<String>>,
+        /// Início de cada PUT em andamento (id do worker, instante).
+        put_started: Mutex<Vec<(usize, Instant)>>,
     }
 
     let shared = Arc::new(SendShared {
-        queue: Mutex::new(jobs.into_iter().collect()),
+        big_queue: Mutex::new(big_jobs.into_iter().collect()),
+        small_queue: Mutex::new(small_jobs.into_iter().collect()),
         bytes_done: AtomicU64::new(0),
         files_done: AtomicU64::new(0),
         sent: AtomicUsize::new(0),
         skipped: AtomicUsize::new(skipped),
-        active_workers: AtomicUsize::new(if total_files == 0 { 0 } else { n_threads }),
+        active_workers: AtomicUsize::new(if total_files == 0 {
+            0
+        } else {
+            n_big + n_small
+        }),
         waiting_teledisco: AtomicBool::new(false),
+        teledisco_offline: AtomicBool::new(false),
         paused_timeout: AtomicBool::new(false),
         failures: Mutex::new(Vec::new()),
         current_file: Mutex::new(None),
+        put_started: Mutex::new(Vec::new()),
     });
 
     if total_files > 0 {
         // `thread::scope` permite usar `client: &CloudHttpClient` nas threads de envio.
         std::thread::scope(|scope| {
             let mut handles = Vec::new();
-            for _ in 0..n_threads {
+            // `(id único do worker, posição no grupo de pequenos)`.
+            let mut worker_specs: Vec<(usize, Option<usize>)> = Vec::new();
+            for _ in 0..n_big {
+                let id = worker_specs.len();
+                worker_specs.push((id, None));
+            }
+            for slot in 0..n_small {
+                let id = worker_specs.len();
+                worker_specs.push((id, Some(slot)));
+            }
+            for (worker_id, small_slot) in worker_specs {
                 let shared = Arc::clone(&shared);
                 let cancel = Arc::clone(&cancel);
                 let origem = origem.to_path_buf();
@@ -1328,14 +1617,37 @@ pub fn send_game(
                 let wait_max = opts.wait_teledisco_max;
                 let cache_root_log = opts.cache_root_for_log.clone();
                 let game_id_log = opts.game_id_for_log.clone();
+                let small_upload_slow = opts.small_upload_slow;
+                let small_upload_penalty = opts.small_upload_penalty;
+                let gate = Arc::clone(&small_gate);
 
                 handles.push(scope.spawn(move || {
                 loop {
                     if cancel.load(Ordering::SeqCst) {
                         break;
                     }
+                    if let Some(slot) = small_slot {
+                        // Grupo de pequenos reduzido (penalidade): só os primeiros slots enviam.
+                        if slot >= gate.limit(Instant::now()) {
+                            let queue_empty = shared
+                                .small_queue
+                                .lock()
+                                .map(|q| q.is_empty())
+                                .unwrap_or(true);
+                            // Sem fila ou envio pausado por falta de TeleDisco: o worker sai.
+                            if queue_empty || shared.paused_timeout.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            std::thread::sleep(SMALL_GATE_POLL);
+                            continue;
+                        }
+                    }
                     let job = {
-                        let mut q = shared.queue.lock().unwrap();
+                        let mut q = if small_slot.is_some() {
+                            shared.small_queue.lock().unwrap()
+                        } else {
+                            shared.big_queue.lock().unwrap()
+                        };
                         q.pop_front()
                     };
                     let Some(job) = job else { break };
@@ -1397,8 +1709,33 @@ pub fn send_game(
                             shared.bytes_done.fetch_add(delta, Ordering::SeqCst);
                         };
 
-                        match client.put_file(&dav_path, &local_path, &cancel, &mut cb) {
+                        let put_started_at = Instant::now();
+                        shared
+                            .put_started
+                            .lock()
+                            .unwrap()
+                            .push((worker_id, put_started_at));
+                        let put_res = client.put_file_typed(&dav_path, &local_path, &cancel, &mut cb);
+                        let put_elapsed = put_started_at.elapsed();
+                        shared
+                            .put_started
+                            .lock()
+                            .unwrap()
+                            .retain(|(id, _)| *id != worker_id);
+
+                        match put_res {
                             Ok(_) => {
+                                if small_slot.is_some() && put_elapsed >= small_upload_slow {
+                                    if let Some(new_limit) =
+                                        gate.halve(Instant::now(), small_upload_penalty)
+                                    {
+                                        log_small_group_change(
+                                            &cache_root_log,
+                                            &game_id_log,
+                                            &format!("webdav_pequenos_reduzido_lento_para_{}", new_limit),
+                                        );
+                                    }
+                                }
                                 shared.sent.fetch_add(1, Ordering::SeqCst);
                                 shared.files_done.fetch_add(1, Ordering::SeqCst);
                                 done_file = true;
@@ -1412,14 +1749,39 @@ pub fn send_game(
                                         .bytes_done
                                         .store(prev.saturating_sub(sent_this_attempt), Ordering::SeqCst);
                                 }
-                                last_err = e.clone();
+                                let offline = e.is_offline();
+                                let needs_wait = e.is_connection_issue();
+                                let limit_err = e.is_limit();
+                                last_err = e.into_message();
 
                                 if cancel.load(Ordering::SeqCst) {
                                     break;
                                 }
 
-                                // Se TeleDisco caiu no meio, pausa e espera voltar por até 10 min.
-                                if e.contains("TeleDisco indisponível") || e.contains("401") {
+                                // Envio pequeno lento ou com erro de limite: grupo cai pela metade
+                                // por 5 minutos antes de voltar ao valor configurado.
+                                if small_slot.is_some()
+                                    && !needs_wait
+                                    && (limit_err || put_elapsed >= small_upload_slow)
+                                {
+                                    if let Some(new_limit) =
+                                        gate.halve(Instant::now(), small_upload_penalty)
+                                    {
+                                        let motivo = if limit_err { "limite" } else { "lento" };
+                                        log_small_group_change(
+                                            &cache_root_log,
+                                            &game_id_log,
+                                            &format!(
+                                                "webdav_pequenos_reduzido_{}_para_{}",
+                                                motivo, new_limit
+                                            ),
+                                        );
+                                    }
+                                }
+
+                                // Se TeleDisco caiu no meio (rede ou 401), pausa e espera voltar por até 10 min.
+                                if needs_wait {
+                                    shared.teledisco_offline.store(offline, Ordering::SeqCst);
                                     shared.waiting_teledisco.store(true, Ordering::SeqCst);
                                     let wait_start = Instant::now();
                                     let mut back = false;
@@ -1436,6 +1798,7 @@ pub fn send_game(
                                         }
                                     }
                                     shared.waiting_teledisco.store(false, Ordering::SeqCst);
+                                    shared.teledisco_offline.store(false, Ordering::SeqCst);
                                     if back {
                                         continue;
                                     } else {
@@ -1475,7 +1838,17 @@ pub fn send_game(
             }));
         }
 
+        let slow_put_notice = opts.slow_put_notice;
+        let mut rate = FileRateTracker::new();
         loop {
+            // Penalidade vencida: o grupo de pequenos volta ao valor configurado.
+            if let Some(restored) = small_gate.restore_if_due(Instant::now()) {
+                log_small_group_change(
+                    &opts.cache_root_for_log,
+                    &opts.game_id_for_log,
+                    &format!("webdav_pequenos_restaurado_para_{}", restored),
+                );
+            }
             let active = shared.active_workers.load(Ordering::SeqCst);
             let done = shared.bytes_done.load(Ordering::SeqCst);
             let fdone = shared.files_done.load(Ordering::SeqCst);
@@ -1484,6 +1857,14 @@ pub fn send_game(
             } else {
                 ((done as f64 / total_bytes as f64) * 100.0).min(100.0)
             };
+            let (files_per_min, eta_files_secs) =
+                rate.observe(started.elapsed(), fdone, total_files);
+            let put_slow = shared
+                .put_started
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, t)| t.elapsed() >= slow_put_notice);
             on_progress(&SendProgress {
                 percent: pct,
                 bytes_done: done,
@@ -1492,6 +1873,10 @@ pub fn send_game(
                 files_total: total_files,
                 current_file: shared.current_file.lock().unwrap().clone(),
                 waiting_teledisco: shared.waiting_teledisco.load(Ordering::SeqCst),
+                files_per_min,
+                eta_files_secs,
+                put_slow,
+                teledisco_offline: shared.teledisco_offline.load(Ordering::SeqCst),
             });
             if active == 0 {
                 break;
@@ -1722,6 +2107,28 @@ pub(crate) mod tests {
         corrupt_head_for: Option<(String, u64)>,
         delete_seen: bool,
         pub(crate) range_requests: Vec<(String, String)>,
+        /// Tamanho em bytes do último corpo XML respondido a um `PROPFIND`.
+        pub(crate) last_propfind_body_len: usize,
+        /// Responde `200` com o corpo inteiro mesmo quando o pedido tem `Range`.
+        pub(crate) ignore_range: bool,
+        /// Bytes extras enviados num `206` além do intervalo pedido.
+        pub(crate) range_extra_bytes: usize,
+        /// Atraso antes de responder cada `PUT` (simula envio demorado).
+        pub(crate) put_delay: Duration,
+        /// Atraso extra antes de responder o `PUT` de um caminho específico (arquivo lento).
+        pub(crate) put_delay_for: HashMap<String, Duration>,
+        /// `PUT`s em andamento agora, amostra por `PUT` iniciado e maior número simultâneo.
+        pub(crate) puts_in_flight: usize,
+        pub(crate) puts_in_flight_samples: Vec<usize>,
+        pub(crate) puts_in_flight_max: usize,
+        /// Ordem em que os `PUT`s foram concluídos (caminho normalizado).
+        pub(crate) put_completed: Vec<String>,
+        /// Fecha a conexão sem responder nos primeiros N `PUT`s (erro de conexão).
+        pub(crate) drop_put_times: usize,
+        /// Responde `401` nos primeiros N `PUT`s (token recusado só no envio).
+        pub(crate) unauthorized_put_times: usize,
+        /// Responde `429` nos primeiros N `PUT`s (erro de limite do servidor).
+        pub(crate) limit_put_times: usize,
     }
 
     pub(crate) struct FakeDavServer {
@@ -1745,6 +2152,18 @@ pub(crate) mod tests {
                 corrupt_head_for: None,
                 delete_seen: false,
                 range_requests: Vec::new(),
+                last_propfind_body_len: 0,
+                ignore_range: false,
+                range_extra_bytes: 0,
+                put_delay: Duration::ZERO,
+                put_delay_for: HashMap::new(),
+                puts_in_flight: 0,
+                puts_in_flight_samples: Vec::new(),
+                puts_in_flight_max: 0,
+                put_completed: Vec::new(),
+                drop_put_times: 0,
+                unauthorized_put_times: 0,
+                limit_put_times: 0,
             }));
             let stop = Arc::new(AtomicBool::new(false));
             let st2 = Arc::clone(&state);
@@ -1755,7 +2174,10 @@ pub(crate) mod tests {
                     match listener.accept() {
                         Ok((stream, _)) => {
                             let _ = stream.set_nonblocking(false);
-                            handle_client(stream, &st2);
+                            // Uma thread por conexão: os envios em paralelo do cliente precisam
+                            // ser atendidos ao mesmo tempo (envio grande não segura os pequenos).
+                            let st_conn = Arc::clone(&st2);
+                            std::thread::spawn(move || handle_client(stream, &st_conn));
                         }
                         Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(10));
@@ -1773,9 +2195,29 @@ pub(crate) mod tests {
             }
         }
 
+        fn test_agent() -> ureq::Agent {
+            // Sem pool de conexões: o servidor falso fecha o socket após cada resposta, e reusar
+            // uma conexão já fechada faz o ureq repetir o envio (contando os bytes duas vezes).
+            ureq::AgentBuilder::new()
+                .max_idle_connections(0)
+                .max_idle_connections_per_host(0)
+                .timeout_connect(Duration::from_secs(15))
+                .timeout_read(STALL_TIMEOUT)
+                .timeout_write(STALL_TIMEOUT)
+                .build()
+        }
+
         pub(crate) fn client(&self, token: &str) -> CloudHttpClient {
             let creds = WebDavCreds::new(self.addr.clone(), token.to_string()).unwrap();
-            CloudHttpClient::new_with_discovery(Arc::new(move || Ok(creds.clone())))
+            CloudHttpClient::with_agent(Self::test_agent(), Arc::new(move || Ok(creds.clone())))
+        }
+
+        /// Cliente de teste com descoberta injetada (credenciais controladas pelo teste).
+        pub(crate) fn client_with_discovery<F>(&self, discover: F) -> CloudHttpClient
+        where
+            F: Fn() -> Result<WebDavCreds, String> + Send + Sync + 'static,
+        {
+            CloudHttpClient::with_agent(Self::test_agent(), Arc::new(discover))
         }
     }
 
@@ -1825,8 +2267,7 @@ pub(crate) mod tests {
             return;
         }
 
-        let mut st = state.lock().unwrap();
-        let expected_auth = format!("Bearer {}", st.token);
+        let expected_auth = format!("Bearer {}", state.lock().unwrap().token);
         if headers.get("authorization").map(String::as_str) != Some(expected_auth.as_str()) {
             let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
             return;
@@ -1834,6 +2275,72 @@ pub(crate) mod tests {
 
         let decoded_path = percent_decode(&raw_path);
         let norm = normalize_dav_compare(&decoded_path);
+
+        // `PUT` é tratado antes do lock geral: o atraso de um envio não pode segurar
+        // as outras conexões (os envios em paralelo precisam correr juntos).
+        if method == "PUT" {
+            let (drop_conn, unauthorized, limit, fail, delay) = {
+                let mut st = state.lock().unwrap();
+                let count = st.put_attempts.entry(norm.clone()).or_insert(0);
+                *count += 1;
+                let attempt_num = *count;
+                let drop_conn = attempt_num <= st.drop_put_times;
+                let unauthorized = attempt_num <= st.unauthorized_put_times;
+                let limit = attempt_num <= st.limit_put_times;
+                let fail = match &st.fail_first_put_for {
+                    Some((fail_path, fail_until)) => {
+                        *fail_path == norm && attempt_num <= *fail_until
+                    }
+                    None => false,
+                };
+                let extra = st
+                    .put_delay_for
+                    .get(&norm)
+                    .copied()
+                    .unwrap_or(Duration::ZERO);
+                (drop_conn, unauthorized, limit, fail, st.put_delay + extra)
+            };
+            if drop_conn {
+                // Sem resposta: o cliente vê erro de conexão.
+                return;
+            }
+            if unauthorized {
+                let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
+                return;
+            }
+            if limit {
+                let _ = stream
+                    .write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n");
+                return;
+            }
+            if fail {
+                let _ =
+                    stream.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n");
+                return;
+            }
+            {
+                let mut st = state.lock().unwrap();
+                let now_in_flight = st.puts_in_flight + 1;
+                st.puts_in_flight = now_in_flight;
+                st.puts_in_flight_samples.push(now_in_flight);
+                if now_in_flight > st.puts_in_flight_max {
+                    st.puts_in_flight_max = now_in_flight;
+                }
+            }
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            {
+                let mut st = state.lock().unwrap();
+                st.puts_in_flight = st.puts_in_flight.saturating_sub(1);
+                st.files.insert(norm.clone(), body);
+                st.put_completed.push(norm);
+            }
+            let _ = stream.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n");
+            return;
+        }
+
+        let mut st = state.lock().unwrap();
 
         match method {
             "GET" => {
@@ -1847,6 +2354,15 @@ pub(crate) mod tests {
                     st.range_requests.push((norm.clone(), rh.clone()));
                 }
                 if let Some(data) = st.files.get(&norm) {
+                    if range.is_some() && st.ignore_range {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                            data.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(data);
+                        return;
+                    }
                     if let Some(rh) = range {
                         let spec = rh.strip_prefix("bytes=").unwrap_or("");
                         let mut parts = spec.split('-');
@@ -1865,7 +2381,8 @@ pub(crate) mod tests {
                             );
                         } else {
                             let end = end_req.min(len - 1);
-                            let slice = &data[start as usize..=end as usize];
+                            let extra = (st.range_extra_bytes as u64).min(len - 1 - end);
+                            let slice = &data[start as usize..=(end + extra) as usize];
                             let head = format!(
                                 "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\n\r\n",
                                 start,
@@ -1916,19 +2433,6 @@ pub(crate) mod tests {
                     let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
                 }
             }
-            "PUT" => {
-                let count = st.put_attempts.entry(norm.clone()).or_insert(0);
-                *count += 1;
-                let attempt_num = *count;
-                if let Some((ref fail_path, fail_until)) = st.fail_first_put_for {
-                    if *fail_path == norm && attempt_num <= fail_until {
-                        let _ = stream.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n");
-                        return;
-                    }
-                }
-                st.files.insert(norm, body);
-                let _ = stream.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n");
-            }
             "PROPFIND" => {
                 let depth = headers.get("depth").map(String::as_str).unwrap_or("0");
                 let exists = st.dirs.contains_key(&norm) || st.files.contains_key(&norm);
@@ -1958,15 +2462,18 @@ pub(crate) mod tests {
                         if let Some(rest) = f.strip_prefix(&prefix) {
                             if !rest.is_empty() && !rest.contains('/') {
                                 let href = format!("{}{}", if raw_path.ends_with('/') { raw_path.clone() } else { format!("{}/", raw_path) }, percent_encode_segment(rest));
+                                // `getetag` imita o rclone (hash hex) e deixa a resposta com tamanho realista.
+                                let etag = format!("{:016x}{:016x}", data.len(), rest.len());
                                 xml.push_str(&format!(
-                                    "<D:response><D:href>{}</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>{}</D:getcontentlength><D:getlastmodified>Wed, 21 Oct 2015 07:28:00 GMT</D:getlastmodified></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
-                                    href, data.len()
+                                    "<D:response><D:href>{}</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>{}</D:getcontentlength><D:getetag>\"{}\"</D:getetag><D:getlastmodified>Wed, 21 Oct 2015 07:28:00 GMT</D:getlastmodified></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
+                                    href, data.len(), etag
                                 ));
                             }
                         }
                     }
                 }
                 xml.push_str("</D:multistatus>");
+                st.last_propfind_body_len = xml.len();
                 let resp = format!(
                     "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\n\r\n{}",
                     xml.len(),
@@ -2200,6 +2707,306 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn small_and_large_queues_run_without_blocking_each_other() {
+        let srv = FakeDavServer::start("tokq1");
+        {
+            let mut st = srv.state.lock().unwrap();
+            // O arquivo grande demora; os pequenos têm que terminar antes dele.
+            st.put_delay_for.insert(
+                "/Jogos/GameQ/grande.bin".to_string(),
+                Duration::from_millis(500),
+            );
+        }
+        let client = srv.client("tokq1");
+        let base = temp_dir("queues");
+        let src = base.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("grande.bin"), vec![b'g'; 1024 * 1024 + 1]).unwrap();
+        for i in 0..3 {
+            fs::write(src.join(format!("pequeno{}.bin", i)), vec![b'p'; 1024]).unwrap();
+        }
+
+        let opts = SendOptions {
+            upload_parallel: 1,
+            upload_parallel_small: 2,
+            retry_delay: Duration::ZERO,
+            ..Default::default()
+        };
+        let rep = send_game(
+            &client,
+            &src,
+            Path::new(r"T:\Jogos"),
+            "GameQ",
+            &opts,
+            Arc::new(AtomicBool::new(false)),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(rep.verified, "verificação final falhou");
+        assert_eq!(rep.sent, 4);
+
+        let st = srv.state.lock().unwrap();
+        let completed = st.put_completed.clone();
+        assert_eq!(
+            completed.last().map(String::as_str),
+            Some("/Jogos/GameQ/grande.bin"),
+            "o grande deveria terminar depois dos pequenos: {:?}",
+            completed
+        );
+        assert!(
+            completed[..3].iter().all(|p| p.contains("pequeno")),
+            "os pequenos deveriam terminar enquanto o grande subia: {:?}",
+            completed
+        );
+        assert!(
+            st.puts_in_flight_max >= 2,
+            "grande e pequeno deveriam rodar ao mesmo tempo: {:?}",
+            st.puts_in_flight_samples
+        );
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn slow_small_upload_halves_small_group_and_logs() {
+        let srv = FakeDavServer::start("tokq2");
+        {
+            let mut st = srv.state.lock().unwrap();
+            for i in 0..10 {
+                st.put_delay_for.insert(
+                    format!("/Jogos/GameS/p{}.bin", i),
+                    Duration::from_millis(120),
+                );
+            }
+        }
+        let client = srv.client("tokq2");
+        let base = temp_dir("small_reduce");
+        let src = base.join("src");
+        fs::create_dir_all(&src).unwrap();
+        for i in 0..10 {
+            fs::write(src.join(format!("p{}.bin", i)), vec![b'x'; 2048]).unwrap();
+        }
+        let log_root = base.join("cache");
+        fs::create_dir_all(&log_root).unwrap();
+
+        let opts = SendOptions {
+            upload_parallel: 1,
+            upload_parallel_small: 4,
+            retry_delay: Duration::ZERO,
+            small_upload_slow: Duration::from_millis(50),
+            small_upload_penalty: Duration::from_secs(30),
+            cache_root_for_log: Some(log_root.clone()),
+            game_id_for_log: "GameS".to_string(),
+            ..Default::default()
+        };
+        let rep = send_game(
+            &client,
+            &src,
+            Path::new(r"T:\Jogos"),
+            "GameS",
+            &opts,
+            Arc::new(AtomicBool::new(false)),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(rep.verified, "verificação final falhou");
+        assert_eq!(rep.sent, 10);
+
+        let log = fs::read_to_string(log_root.join("cloudstage.log")).unwrap();
+        assert!(
+            log.contains("fase=webdav_pequenos_reduzido_lento_para_2"),
+            "faltou o log da primeira redução: {}",
+            log
+        );
+        assert!(
+            log.contains("fase=webdav_pequenos_reduzido_lento_para_1"),
+            "faltou o log da segunda redução: {}",
+            log
+        );
+
+        let st = srv.state.lock().unwrap();
+        assert_eq!(
+            st.puts_in_flight_max, 4,
+            "a primeira onda deveria usar os 4 envios simultâneos: {:?}",
+            st.puts_in_flight_samples
+        );
+        let samples = &st.puts_in_flight_samples;
+        let tail = &samples[samples.len() - 2..];
+        assert!(
+            tail.iter().all(|&n| n == 1),
+            "depois da redução os pequenos deveriam ir um por vez: {:?}",
+            samples
+        );
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn limit_error_on_small_upload_halves_small_group_and_logs() {
+        let srv = FakeDavServer::start("tokq4");
+        {
+            // O primeiro PUT do grupo pequeno volta 429 (limite do servidor).
+            srv.state.lock().unwrap().limit_put_times = 1;
+        }
+        let client = srv.client("tokq4");
+        let base = temp_dir("small_limit");
+        let src = base.join("src");
+        fs::create_dir_all(&src).unwrap();
+        for i in 0..5 {
+            fs::write(src.join(format!("q{}.bin", i)), vec![b'y'; 1024]).unwrap();
+        }
+        let log_root = base.join("cache");
+        fs::create_dir_all(&log_root).unwrap();
+
+        let opts = SendOptions {
+            upload_parallel: 1,
+            upload_parallel_small: 4,
+            retry_delay: Duration::ZERO,
+            small_upload_penalty: Duration::from_secs(30),
+            cache_root_for_log: Some(log_root.clone()),
+            game_id_for_log: "GameL".to_string(),
+            ..Default::default()
+        };
+        let rep = send_game(
+            &client,
+            &src,
+            Path::new(r"T:\Jogos"),
+            "GameL",
+            &opts,
+            Arc::new(AtomicBool::new(false)),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(rep.verified, "verificação final falhou");
+        assert_eq!(rep.sent, 5, "o arquivo com 429 deveria ser reenviado");
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+
+        let log = fs::read_to_string(log_root.join("cloudstage.log")).unwrap();
+        assert!(
+            log.contains("fase=webdav_pequenos_reduzido_limite_para_2"),
+            "faltou o log da redução por limite: {}",
+            log
+        );
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn small_gate_halves_and_restores_after_penalty() {
+        let gate = SmallGate::new(4);
+        let t0 = Instant::now();
+        assert_eq!(gate.limit(t0), 4);
+
+        // Envio lento: grupo cai pela metade por 5 minutos.
+        assert_eq!(gate.halve(t0, Duration::from_secs(300)), Some(2));
+        assert_eq!(gate.limit(t0 + Duration::from_secs(10)), 2);
+
+        // Outro envio lento dentro da penalidade: cai de novo, com mínimo 1.
+        assert_eq!(
+            gate.halve(t0 + Duration::from_secs(10), Duration::from_secs(300)),
+            Some(1)
+        );
+        assert_eq!(
+            gate.halve(t0 + Duration::from_secs(20), Duration::from_secs(300)),
+            None,
+            "com o grupo em 1 não há mais o que reduzir"
+        );
+        assert_eq!(gate.limit(t0 + Duration::from_secs(30)), 1);
+
+        // Penalidade vencida (última redução em t0+20 + 300 s): volta ao configurado.
+        let due = t0 + Duration::from_secs(321);
+        assert_eq!(gate.restore_if_due(due), Some(4));
+        assert_eq!(gate.limit(due), 4);
+        assert_eq!(gate.restore_if_due(due), None);
+    }
+
+    #[test]
+    fn parallel_queues_produce_same_files_and_sizes_as_serial() {
+        let srv = FakeDavServer::start("tokq3");
+        let client = srv.client("tokq3");
+        let base = temp_dir("same_result");
+        let src = base.join("src");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("a_pequeno.bin"), vec![b'a'; 512]).unwrap();
+        // Exatamente 1 MiB ainda é "pequeno".
+        fs::write(src.join("sub/b_pequeno.bin"), vec![b'b'; 1024 * 1024]).unwrap();
+        fs::write(src.join("c_grande.bin"), vec![b'c'; 1024 * 1024 + 1]).unwrap();
+        fs::write(src.join("sub/d_grande.bin"), vec![b'd'; 1024 * 1024 + 7]).unwrap();
+
+        let serial = SendOptions {
+            upload_parallel: 1,
+            upload_parallel_small: 1,
+            retry_delay: Duration::ZERO,
+            ..Default::default()
+        };
+        let parallel = SendOptions {
+            upload_parallel: 2,
+            upload_parallel_small: 4,
+            retry_delay: Duration::ZERO,
+            ..Default::default()
+        };
+
+        let rep_serial = send_game(
+            &client,
+            &src,
+            Path::new(r"T:\Jogos"),
+            "GameSerial",
+            &serial,
+            Arc::new(AtomicBool::new(false)),
+            &mut |_| {},
+        )
+        .unwrap();
+        let rep_parallel = send_game(
+            &client,
+            &src,
+            Path::new(r"T:\Jogos"),
+            "GameParallel",
+            &parallel,
+            Arc::new(AtomicBool::new(false)),
+            &mut |_| {},
+        )
+        .unwrap();
+
+        assert!(rep_serial.verified, "envio em série não verificou");
+        assert!(rep_parallel.verified, "envio em paralelo não verificou");
+        assert!(rep_serial.failed.is_empty(), "{:?}", rep_serial.failed);
+        assert!(rep_parallel.failed.is_empty(), "{:?}", rep_parallel.failed);
+        assert_eq!(rep_serial.sent, 4);
+        assert_eq!(rep_parallel.sent, rep_serial.sent);
+        assert_eq!(rep_parallel.skipped, rep_serial.skipped);
+
+        let st = srv.state.lock().unwrap();
+        let collect = |game: &str| -> Vec<(String, u64)> {
+            let prefix = format!("/Jogos/{}/", game);
+            let mut out: Vec<(String, u64)> = st
+                .files
+                .iter()
+                .filter_map(|(path, data)| {
+                    path.strip_prefix(&prefix)
+                        .map(|rel| (rel.to_string(), data.len() as u64))
+                })
+                .collect();
+            out.sort();
+            out
+        };
+        let em_serie = collect("GameSerial");
+        let em_paralelo = collect("GameParallel");
+        assert_eq!(em_serie.len(), 4, "arquivos: {:?}", em_serie);
+        assert_eq!(
+            em_serie, em_paralelo,
+            "arquivos e tamanhos deveriam ser iguais"
+        );
+        for (rel, _) in &em_serie {
+            let a = format!("/Jogos/GameSerial/{}", rel);
+            let b = format!("/Jogos/GameParallel/{}", rel);
+            assert_eq!(
+                st.files.get(&a),
+                st.files.get(&b),
+                "conteúdo diferente em {}",
+                rel
+            );
+        }
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
     fn sync_tree_http_skips_equal_and_respects_newer_cloud_conflict() {
         let srv = FakeDavServer::start("tok6");
         {
@@ -2231,5 +3038,343 @@ pub(crate) mod tests {
         let st = srv.state.lock().unwrap();
         assert_eq!(st.files.get("/Jogos/GameD/saves/new.sav").unwrap(), b"56789");
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn propfind_lists_60k_files_with_response_over_20mb() {
+        const TOTAL: usize = 60_000;
+        let srv = FakeDavServer::start("tok7");
+        {
+            let mut st = srv.state.lock().unwrap();
+            st.dirs.insert("/Jogos/GameBig".to_string(), ());
+            for i in 0..TOTAL {
+                let name = format!("arquivo_{:06}_com_nome_longo_para_teste_de_listagem.bin", i);
+                let size = 1 + (i % 97);
+                st.files
+                    .insert(format!("/Jogos/GameBig/{}", name), vec![b'x'; size]);
+            }
+        }
+        let client = srv.client("tok7");
+        let entries = client.propfind_depth1("/Jogos/GameBig").unwrap();
+        assert_eq!(entries.len(), TOTAL);
+        for e in &entries {
+            let idx: usize = e.name[8..14].parse().unwrap();
+            assert_eq!(e.size, (1 + (idx % 97)) as u64, "tamanho errado de {}", e.name);
+            assert!(!e.is_dir);
+        }
+        let body_len = srv.state.lock().unwrap().last_propfind_body_len;
+        assert!(
+            body_len > 20 * 1024 * 1024,
+            "resposta do PROPFIND deveria passar de 20 MB, veio {} B",
+            body_len
+        );
+    }
+
+    fn closed_port_addr() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        addr
+    }
+
+    #[test]
+    fn file_rate_tracker_uses_5_minute_window_and_2_minute_minimum() {
+        let mut rate = FileRateTracker::new();
+
+        // Sem tempo decorrido não há ritmo nem ETA.
+        let (per_min, eta) = rate.observe(Duration::from_secs(0), 0, 1000);
+        assert_eq!(per_min, 0.0);
+        assert!(eta.is_none());
+
+        // Rajada de 600 arquivos no primeiro minuto: 600/min, mas ainda "calculando" (< 2 min).
+        let (per_min, eta) = rate.observe(Duration::from_secs(60), 600, 1000);
+        assert!((per_min - 600.0).abs() < 0.001, "ritmo: {}", per_min);
+        assert!(eta.is_none(), "com 1 min de dados deveria ser 'calculando'");
+
+        // Aos 2 min a média é sobre os 2 min (600 arquivos -> 300/min) e já dá ETA:
+        // 400 restantes a 300/min = 80 s.
+        let (per_min, eta) = rate.observe(Duration::from_secs(120), 600, 1000);
+        assert!((per_min - 300.0).abs() < 0.001, "ritmo: {}", per_min);
+        let eta = eta.expect("aos 2 min o ETA deveria existir");
+        assert!((eta - 80.0).abs() < 0.01, "eta: {}", eta);
+
+        // Aos 6 min a rajada do 1º minuto saiu da janela de 5 min: ritmo 0 e volta a "calculando".
+        let (per_min, eta) = rate.observe(Duration::from_secs(360), 600, 1000);
+        assert_eq!(per_min, 0.0, "janela de 5 min deveria descartar a rajada antiga");
+        assert!(eta.is_none());
+    }
+
+    #[test]
+    fn send_progress_reports_files_per_minute_and_eta_calculating() {
+        let srv = FakeDavServer::start("tokp1");
+        srv.state.lock().unwrap().put_delay = Duration::from_millis(120);
+        let client = srv.client("tokp1");
+        let base = temp_dir("prog_rate");
+        let src = base.join("src");
+        fs::create_dir_all(&src).unwrap();
+        for i in 0..4 {
+            fs::write(src.join(format!("f{}.bin", i)), vec![b'a'; 4096]).unwrap();
+        }
+
+        let opts = SendOptions {
+            upload_parallel: 1,
+            retry_delay: Duration::ZERO,
+            ..Default::default()
+        };
+        let samples: Arc<Mutex<Vec<SendProgress>>> = Arc::new(Mutex::new(Vec::new()));
+        let samples_cb = Arc::clone(&samples);
+        let rep = send_game(
+            &client,
+            &src,
+            Path::new(r"T:\Jogos"),
+            "GameP",
+            &opts,
+            Arc::new(AtomicBool::new(false)),
+            &mut |p: &SendProgress| samples_cb.lock().unwrap().push(p.clone()),
+        )
+        .unwrap();
+        assert!(rep.verified);
+
+        let samples = samples.lock().unwrap().clone();
+        assert!(samples.len() >= 3, "esperado várias amostras: {}", samples.len());
+        assert!(
+            samples.last().unwrap().files_per_min > 0.0,
+            "arquivos por minuto deveria ser > 0: {:?}",
+            samples.iter().map(|s| s.files_per_min).collect::<Vec<_>>()
+        );
+        for s in &samples {
+            assert!(
+                s.eta_files_secs.is_none(),
+                "com menos de 2 min de dados o restante deveria ser 'calculando'"
+            );
+            assert!(
+                !s.put_slow,
+                "PUT de 120 ms não pode marcar 'Esperando o Telegram'"
+            );
+            assert!(!s.teledisco_offline);
+        }
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn send_progress_flags_slow_put_without_error() {
+        let srv = FakeDavServer::start("tokp2");
+        srv.state.lock().unwrap().put_delay = Duration::from_millis(400);
+        let client = srv.client("tokp2");
+        let base = temp_dir("prog_slow");
+        let src = base.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.bin"), vec![b'b'; 2048]).unwrap();
+
+        let opts = SendOptions {
+            upload_parallel: 1,
+            retry_delay: Duration::ZERO,
+            slow_put_notice: Duration::from_millis(50),
+            ..Default::default()
+        };
+        let samples: Arc<Mutex<Vec<SendProgress>>> = Arc::new(Mutex::new(Vec::new()));
+        let samples_cb = Arc::clone(&samples);
+        let rep = send_game(
+            &client,
+            &src,
+            Path::new(r"T:\Jogos"),
+            "GameSlow",
+            &opts,
+            Arc::new(AtomicBool::new(false)),
+            &mut |p: &SendProgress| samples_cb.lock().unwrap().push(p.clone()),
+        )
+        .unwrap();
+        assert!(rep.verified);
+
+        let samples = samples.lock().unwrap().clone();
+        assert!(
+            samples.iter().any(|s| s.put_slow),
+            "PUT acima de 50 ms deveria marcar 'Esperando o Telegram'"
+        );
+        assert!(
+            samples.iter().all(|s| !s.teledisco_offline),
+            "PUT lento sem erro não é 'TeleDisco fora do ar'"
+        );
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn send_progress_marks_offline_on_connection_error() {
+        let srv = FakeDavServer::start("tokp3");
+        srv.state.lock().unwrap().drop_put_times = 2;
+        let client = srv.client("tokp3");
+        let base = temp_dir("prog_off");
+        let src = base.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.bin"), b"abc").unwrap();
+
+        let opts = SendOptions {
+            upload_parallel: 1,
+            retry_delay: Duration::ZERO,
+            wait_teledisco_interval: Duration::from_millis(300),
+            wait_teledisco_max: Duration::from_secs(5),
+            ..Default::default()
+        };
+        let samples: Arc<Mutex<Vec<SendProgress>>> = Arc::new(Mutex::new(Vec::new()));
+        let samples_cb = Arc::clone(&samples);
+        let rep = send_game(
+            &client,
+            &src,
+            Path::new(r"T:\Jogos"),
+            "GameOff",
+            &opts,
+            Arc::new(AtomicBool::new(false)),
+            &mut |p: &SendProgress| samples_cb.lock().unwrap().push(p.clone()),
+        )
+        .unwrap();
+        assert!(rep.verified, "deveria retomar quando o servidor voltasse");
+
+        let samples = samples.lock().unwrap().clone();
+        assert!(
+            samples.iter().any(|s| s.teledisco_offline),
+            "queda de conexão deveria marcar 'TeleDisco fora do ar'"
+        );
+        assert!(samples.iter().any(|s| s.waiting_teledisco));
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn send_progress_does_not_mark_offline_on_401() {
+        let srv = FakeDavServer::start("tokp4");
+        srv.state.lock().unwrap().unauthorized_put_times = 2;
+        let client = srv.client("tokp4");
+        let base = temp_dir("prog_401");
+        let src = base.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.bin"), b"abc").unwrap();
+
+        let opts = SendOptions {
+            upload_parallel: 1,
+            retry_delay: Duration::ZERO,
+            wait_teledisco_interval: Duration::from_millis(300),
+            wait_teledisco_max: Duration::from_secs(5),
+            ..Default::default()
+        };
+        let samples: Arc<Mutex<Vec<SendProgress>>> = Arc::new(Mutex::new(Vec::new()));
+        let samples_cb = Arc::clone(&samples);
+        let rep = send_game(
+            &client,
+            &src,
+            Path::new(r"T:\Jogos"),
+            "Game401",
+            &opts,
+            Arc::new(AtomicBool::new(false)),
+            &mut |p: &SendProgress| samples_cb.lock().unwrap().push(p.clone()),
+        )
+        .unwrap();
+        assert!(rep.verified);
+
+        let samples = samples.lock().unwrap().clone();
+        assert!(
+            samples.iter().any(|s| s.waiting_teledisco),
+            "401 deveria pausar esperando o TeleDisco"
+        );
+        assert!(
+            samples.iter().all(|s| !s.teledisco_offline),
+            "401 (token) não é 'TeleDisco fora do ar'"
+        );
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn get_range_rejects_server_that_ignores_range() {
+        let srv = FakeDavServer::start("tokr1");
+        {
+            let mut st = srv.state.lock().unwrap();
+            st.ignore_range = true;
+            st.files
+                .insert("/Jogos/GameR/data.bin".to_string(), vec![b'Z'; 64]);
+        }
+        let client = srv.client("tokr1");
+        let err = client
+            .get_range("/Jogos/GameR/data.bin", 10, 8)
+            .unwrap_err();
+        assert!(
+            err.contains("ignorou o Range"),
+            "mensagem deveria explicar o Range ignorado: {}",
+            err
+        );
+        let st = srv.state.lock().unwrap();
+        assert_eq!(st.range_requests.len(), 1, "o GET saiu com Range");
+    }
+
+    #[test]
+    fn get_range_caps_body_to_requested_block() {
+        let srv = FakeDavServer::start("tokr2");
+        {
+            let mut st = srv.state.lock().unwrap();
+            st.range_extra_bytes = 20;
+            st.files.insert(
+                "/Jogos/GameR/data.bin".to_string(),
+                (0..100u8).collect::<Vec<u8>>(),
+            );
+        }
+        let client = srv.client("tokr2");
+        let buf = client.get_range("/Jogos/GameR/data.bin", 10, 10).unwrap();
+        assert_eq!(buf.len(), 10, "não pode ler além do bloco pedido");
+        assert_eq!(buf, (10..20u8).collect::<Vec<u8>>());
+    }
+
+    #[test]
+    fn rediscover_retries_once_on_401_with_new_token() {
+        let srv = FakeDavServer::start("tokok");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+        let addr = srv.addr.clone();
+        let client = srv.client_with_discovery(move || {
+            let n = calls_cb.fetch_add(1, Ordering::SeqCst);
+            let token = if n == 0 { "tokErrado" } else { "tokok" };
+            WebDavCreds::new(addr.clone(), token.to_string())
+        });
+        assert!(client.mkcol("/Jogos/GameR").is_ok());
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "401 deve redescobrir porta/token e repetir uma vez"
+        );
+    }
+
+    #[test]
+    fn rediscover_retries_once_on_connection_refused() {
+        let srv = FakeDavServer::start("tokref");
+        let dead = closed_port_addr();
+        let live = srv.addr.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+        let client = srv.client_with_discovery(move || {
+            let n = calls_cb.fetch_add(1, Ordering::SeqCst);
+            let addr = if n == 0 { dead.clone() } else { live.clone() };
+            WebDavCreds::new(addr, "tokref".to_string())
+        });
+        assert!(client.mkcol("/Jogos/GameRef").is_ok());
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "conexão recusada deve redescobrir e repetir uma vez"
+        );
+    }
+
+    #[test]
+    fn rediscover_gives_up_after_one_retry() {
+        let srv = FakeDavServer::start("tokgive");
+        let dead = closed_port_addr();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+        let client = srv.client_with_discovery(move || {
+            calls_cb.fetch_add(1, Ordering::SeqCst);
+            WebDavCreds::new(dead.clone(), "tok".to_string())
+        });
+        let err = client.mkcol("/Jogos/GameFalha").unwrap_err();
+        assert!(err.contains("TeleDisco indisponível"), "mensagem: {}", err);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "deve repetir só uma vez depois de redescobrir"
+        );
     }
 }

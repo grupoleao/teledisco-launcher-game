@@ -70,6 +70,17 @@ function formatEta(etaSecs) {
   return `${mins}m ${rem}s`;
 }
 
+// "Restante estimado" do envio, por arquivos: "Xh Ym", ou "calculando" com menos de 2 min de dados.
+function formatEtaHours(etaSecs) {
+  if (etaSecs == null || !Number.isFinite(etaSecs) || etaSecs < 0) {
+    return "calculando";
+  }
+  const totalMins = Math.ceil(etaSecs / 60);
+  const hours = Math.floor(totalMins / 60);
+  const mins = totalMins % 60;
+  return `${hours}h ${mins}m`;
+}
+
 function showBanner(text, isError = false) {
   const banner = document.getElementById("status-banner");
   if (!text) {
@@ -1262,6 +1273,7 @@ async function openSettings() {
         document.getElementById("cfg-policy-mode").value = cfg.policy_mode || "limit_gb";
         document.getElementById("cfg-policy-value").value = String(cfg.policy_value || 80);
         document.getElementById("cfg-upload-parallel").value = String(cfg.upload_parallel || 2);
+        document.getElementById("cfg-upload-parallel-small").value = String(cfg.upload_parallel_small || 4);
         document.getElementById("cfg-prevent-sleep").checked = cfg.prevent_sleep_during_upload !== false;
         document.getElementById("cfg-auto-upload-new").checked = Boolean(cfg.auto_upload_new);
         document.getElementById("cfg-auto-delete-verify").checked = Boolean(cfg.auto_delete_after_verify);
@@ -1271,6 +1283,7 @@ async function openSettings() {
         document.getElementById("cfg-policy-mode").value = "limit_gb";
         document.getElementById("cfg-policy-value").value = "80";
         document.getElementById("cfg-upload-parallel").value = "2";
+        document.getElementById("cfg-upload-parallel-small").value = "4";
         document.getElementById("cfg-prevent-sleep").checked = true;
         document.getElementById("cfg-auto-upload-new").checked = false;
         document.getElementById("cfg-auto-delete-verify").checked = false;
@@ -1374,6 +1387,7 @@ async function saveSettings(event) {
     policy_value: Number(document.getElementById("cfg-policy-value").value) || 0,
     auto_upload_new: document.getElementById("cfg-auto-upload-new").checked,
     upload_parallel: Number(document.getElementById("cfg-upload-parallel").value) || 2,
+    upload_parallel_small: Number(document.getElementById("cfg-upload-parallel-small").value) || 4,
     prevent_sleep_during_upload: document.getElementById("cfg-prevent-sleep").checked,
     auto_delete_after_verify: document.getElementById("cfg-auto-delete-verify").checked,
   };
@@ -1765,11 +1779,19 @@ function setupEvents() {
 
     const pct = Math.max(0, Math.min(100, Number(p.percent) || 0));
     progressFill.style.width = `${pct.toFixed(1)}%`;
-    statusText.textContent = p.waiting_teledisco
-      ? `Aguardando o TeleDisco (${p.game_name})...`
-      : `Enviando "${p.game_name}" (${pct.toFixed(1)}%)`;
+    statusText.textContent = p.teledisco_offline
+      ? `TeleDisco fora do ar (${p.game_name})`
+      : p.put_slow
+        ? `Esperando o Telegram (${p.game_name})...`
+        : p.waiting_teledisco
+          ? `Aguardando o TeleDisco (${p.game_name})...`
+          : `Enviando "${p.game_name}" (${pct.toFixed(1)}%)`;
     fileText.textContent = p.current_file || "";
-    details.textContent = `${formatMb(p.bytes_done)} / ${formatMb(p.bytes_total)} • Arquivos: ${p.files_done} de ${p.files_total}`;
+    details.textContent =
+      `${formatMb(p.bytes_done)} / ${formatMb(p.bytes_total)} • ` +
+      `Arquivos: ${p.files_done} de ${p.files_total} • ` +
+      `${Number(p.files_per_min || 0).toFixed(1)} arq/min • ` +
+      `Restante estimado: ${formatEtaHours(p.eta_files_secs)}`;
   });
 
   listen("external-upload-finished", (event) => {

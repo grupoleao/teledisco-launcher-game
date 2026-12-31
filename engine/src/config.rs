@@ -18,9 +18,15 @@ pub const DEFAULT_LIMIT_GB: u64 = 80;
 pub const DEFAULT_CACHE_SUBDIR: &str = "CloudStageCache";
 /// Envio paralelo padrão via WebDAV (1 a 4).
 pub const DEFAULT_UPLOAD_PARALLEL: usize = 2;
+/// Envio paralelo padrão de arquivos pequenos (até 1 MiB) via WebDAV (1 a 16).
+pub const DEFAULT_UPLOAD_PARALLEL_SMALL: usize = 4;
 
 fn default_upload_parallel() -> usize {
     DEFAULT_UPLOAD_PARALLEL
+}
+
+fn default_upload_parallel_small() -> usize {
+    DEFAULT_UPLOAD_PARALLEL_SMALL
 }
 
 fn default_true() -> bool {
@@ -69,6 +75,9 @@ pub struct Config {
     pub auto_upload_new: bool,
     #[serde(default = "default_upload_parallel")]
     pub upload_parallel: usize,
+    /// Envios simultâneos de arquivos pequenos (até 1 MiB), em grupo próprio.
+    #[serde(default = "default_upload_parallel_small")]
+    pub upload_parallel_small: usize,
     #[serde(default = "default_true")]
     pub prevent_sleep_during_upload: bool,
     /// Apaga a cópia local automaticamente depois de uma conferência completa 100% idêntica.
@@ -88,6 +97,7 @@ impl Config {
             cache_policy: CachePolicy::default(),
             auto_upload_new: false,
             upload_parallel: DEFAULT_UPLOAD_PARALLEL,
+            upload_parallel_small: DEFAULT_UPLOAD_PARALLEL_SMALL,
             prevent_sleep_during_upload: true,
             auto_delete_after_verify: false,
         }
@@ -163,6 +173,11 @@ pub fn validate_config(config: &Config) -> Result<(), ConfigError> {
     if config.upload_parallel < 1 || config.upload_parallel > 4 {
         return Err(ConfigError::Invalid(
             "upload_parallel deve estar entre 1 e 4".to_string(),
+        ));
+    }
+    if config.upload_parallel_small < 1 || config.upload_parallel_small > 16 {
+        return Err(ConfigError::Invalid(
+            "upload_parallel_small deve estar entre 1 e 16".to_string(),
         ));
     }
     if config.buffer_mb < 1 {
@@ -420,6 +435,30 @@ mod tests {
     fn normalize_cache_root_appends_subdir_on_drive_root() {
         assert_eq!(normalize_cache_root(r"D:\"), r"D:\CloudStageCache");
         assert_eq!(normalize_cache_root(r"  C:\Cache  "), r"C:\Cache");
+    }
+
+    #[test]
+    fn small_upload_parallel_defaults_to_4_and_accepts_1_to_16() {
+        let base = temp_dir("small_parallel");
+        let lib = base.join("lib");
+        let cache = base.join("cache");
+        fs::create_dir_all(&lib).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+
+        let mut cfg = Config::new(lib.display().to_string(), cache.display().to_string());
+        assert_eq!(cfg.upload_parallel_small, 4);
+        validate_config(&cfg).unwrap();
+
+        cfg.upload_parallel_small = 1;
+        validate_config(&cfg).unwrap();
+        cfg.upload_parallel_small = 16;
+        validate_config(&cfg).unwrap();
+
+        cfg.upload_parallel_small = 0;
+        assert!(validate_config(&cfg).is_err());
+        cfg.upload_parallel_small = 17;
+        assert!(validate_config(&cfg).is_err());
+        fs::remove_dir_all(&base).unwrap();
     }
 }
 
